@@ -258,6 +258,13 @@ export async function initDatabase(): Promise<void> {
     // après coup, donc migration additive comme les autres colonnes de cette table.
     ensureColumns(db, 'session_feedback', [['shark_appeared', 'shark_appeared INTEGER DEFAULT 0']]);
 
+    // "Énergie physique" scindée en deux curseurs plus précis (sommeil / repas) : physical_feeling
+    // reste en lecture pour l'historique déjà enregistré, mais n'est plus jamais écrit.
+    ensureColumns(db, 'session_feedback', [
+      ['sleep_feeling', 'sleep_feeling INTEGER'],
+      ['meals_feeling', 'meals_feeling INTEGER'],
+    ]);
+
     // Suivi du poids de corps : une entrée par jour, photo optionnelle (chemin local persistant,
     // copié depuis la galerie/l'appareil photo au moment de l'ajout — jamais l'URI temporaire
     // renvoyée par le sélecteur).
@@ -1015,15 +1022,17 @@ export function saveWorkoutLogs(logs: WorkoutLogEntry[]): void {
 }
 
 /**
- * Enregistre le ressenti mental/physique (1-5) et les étirements d'une séance, saisis sur le
- * bilan de fin de séance. Tous les champs sont optionnels : appelé seulement si au moins un a
- * été renseigné (pas de ligne vide créée pour rien).
+ * Enregistre le ressenti de fin de séance (sommeil / repas / forme mentale, 1-5) et les
+ * étirements. Tous les champs sont optionnels : appelé seulement si au moins un a été renseigné
+ * (pas de ligne vide créée pour rien). physical_feeling (ancien curseur "énergie physique",
+ * remplacé par sommeil + repas) n'est plus jamais écrit ici, seulement lu pour l'historique.
  */
 export function saveSessionFeedback(
   date: string,
   workoutId: number,
-  physicalFeeling: number | null,
   mentalFeeling: number | null,
+  sleepFeeling: number | null,
+  mealsFeeling: number | null,
   stretched: boolean,
   sharkAppeared: boolean = false
 ): void {
@@ -1031,14 +1040,15 @@ export function saveSessionFeedback(
 
   try {
     db.runSync(
-      `INSERT INTO session_feedback (date, workout_id, physical_feeling, mental_feeling, stretched, shark_appeared)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO session_feedback (date, workout_id, mental_feeling, sleep_feeling, meals_feeling, stretched, shark_appeared)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(date, workout_id) DO UPDATE SET
-         physical_feeling = excluded.physical_feeling,
          mental_feeling = excluded.mental_feeling,
+         sleep_feeling = excluded.sleep_feeling,
+         meals_feeling = excluded.meals_feeling,
          stretched = excluded.stretched,
          shark_appeared = excluded.shark_appeared;`,
-      [date, workoutId, physicalFeeling, mentalFeeling, stretched ? 1 : 0, sharkAppeared ? 1 : 0]
+      [date, workoutId, mentalFeeling, sleepFeeling, mealsFeeling, stretched ? 1 : 0, sharkAppeared ? 1 : 0]
     );
   } catch (error) {
     console.error('Erreur saveSessionFeedback:', error);
@@ -1048,8 +1058,12 @@ export function saveSessionFeedback(
 export interface SessionFeedbackRow {
   date: string;
   workoutId: number;
+  // Ancien curseur "énergie physique", remplacé par sleepFeeling + mealsFeeling — conservé en
+  // lecture seule pour que l'historique d'avant le changement garde son ressenti affiché.
   physicalFeeling: number | null;
   mentalFeeling: number | null;
+  sleepFeeling: number | null;
+  mealsFeeling: number | null;
   stretched: boolean;
   sharkAppeared: boolean;
 }
@@ -1068,16 +1082,20 @@ export function getAllSessionFeedback(): SessionFeedbackRow[] {
         workout_id: number;
         physical_feeling: number | null;
         mental_feeling: number | null;
+        sleep_feeling: number | null;
+        meals_feeling: number | null;
         stretched: number;
         shark_appeared: number | null;
       }>(
-        'SELECT date, workout_id, physical_feeling, mental_feeling, stretched, shark_appeared FROM session_feedback;'
+        'SELECT date, workout_id, physical_feeling, mental_feeling, sleep_feeling, meals_feeling, stretched, shark_appeared FROM session_feedback;'
       )
       .map((r) => ({
         date: r.date,
         workoutId: r.workout_id,
         physicalFeeling: r.physical_feeling,
         mentalFeeling: r.mental_feeling,
+        sleepFeeling: r.sleep_feeling,
+        mealsFeeling: r.meals_feeling,
         stretched: !!r.stretched,
         sharkAppeared: !!r.shark_appeared,
       }));
@@ -1787,10 +1805,18 @@ export function getDashboardSummary(weeksCount: number = 8): DashboardSummary {
   const daysSince = daysSinceBySplit(byDate, today, workouts.map((w) => w.id));
   const recovery = workouts.map((w) => ({ workoutId: w.id, name: w.name, daysSince: daysSince.get(w.id) ?? null }));
 
+  // "Forme" : moyenne sommeil/repas (nouveaux curseurs) ; pour l'historique d'avant ce
+  // changement, qui n'a que l'ancien curseur "énergie physique", on retombe dessus pour ne pas
+  // couper la tendance.
   const energy = getAllSessionFeedback()
-    .filter((f) => f.physicalFeeling != null)
     .sort((a, b) => (a.date === b.date ? a.workoutId - b.workoutId : a.date < b.date ? -1 : 1))
-    .map((f) => f.physicalFeeling as number)
+    .map((f) => {
+      if (f.sleepFeeling != null && f.mealsFeeling != null) return (f.sleepFeeling + f.mealsFeeling) / 2;
+      if (f.sleepFeeling != null) return f.sleepFeeling;
+      if (f.mealsFeeling != null) return f.mealsFeeling;
+      return f.physicalFeeling;
+    })
+    .filter((v): v is number => v != null)
     .slice(-10);
   const trend = energyTrend(energy);
 

@@ -74,9 +74,8 @@ function nextSessionDelta(decision: ProgressionDecision, results: SetResult[]): 
   return { text: '= même charge', a11y: 'même charge', up: false };
 }
 
-// Une échelle 1-5 à taper (énergie physique / motivation mentale, mêmes pastilles pour les
-// deux), extraite en composant plutôt que dupliquée deux fois avec seulement le libellé et
-// l'état lié qui changent.
+// Une échelle 1-5 à taper (sommeil / repas / forme mentale, mêmes pastilles pour les trois),
+// extraite en composant plutôt que dupliquée avec seulement le libellé et l'état lié qui changent.
 const FeelingScaleRow: React.FC<{
   label: string;
   endLabels: [string, string];
@@ -149,10 +148,12 @@ export const WorkoutSummaryScreen: React.FC<WorkoutSummaryProps> = ({
   const slideAnim = useRef(new Animated.Value(20)).current;
   const split = THEME.splits[summary.workoutId];
 
-  // Ressenti mental/physique + étirements : tout optionnel, saisi ici et jamais utilisé par le
-  // moteur de progression (purement un journal pour l'utilisateur).
-  const [physicalFeeling, setPhysicalFeeling] = useState<number | null>(null);
+  // Ressenti de fin de séance + étirements : tout optionnel, saisi ici et jamais utilisé par le
+  // moteur de progression (purement un journal pour l'utilisateur). "Énergie physique" scindée
+  // en sommeil + repas, plus précis pour le suivi.
   const [mentalFeeling, setMentalFeeling] = useState<number | null>(null);
+  const [sleepFeeling, setSleepFeeling] = useState<number | null>(null);
+  const [mealsFeeling, setMealsFeeling] = useState<number | null>(null);
   const [stretched, setStretched] = useState(false);
 
   // Sauvegarde à chaque changement (et d'emblée si le buff requin est apparu) plutôt qu'au seul
@@ -164,8 +165,8 @@ export const WorkoutSummaryScreen: React.FC<WorkoutSummaryProps> = ({
       isFirstFeedbackRun.current = false;
       if (!summary.sharkAppeared) return;
     }
-    saveSessionFeedback(summary.date, summary.workoutId, physicalFeeling, mentalFeeling, stretched, summary.sharkAppeared);
-  }, [physicalFeeling, mentalFeeling, stretched]);
+    saveSessionFeedback(summary.date, summary.workoutId, mentalFeeling, sleepFeeling, mealsFeeling, stretched, summary.sharkAppeared);
+  }, [mentalFeeling, sleepFeeling, mealsFeeling, stretched]);
 
   const handleClose = () => {
     onClose();
@@ -337,20 +338,27 @@ export const WorkoutSummaryScreen: React.FC<WorkoutSummaryProps> = ({
           </View>
         </View>
 
-        {/* Ressenti mental/physique + étirements (optionnel) */}
+        {/* Ressenti (sommeil / repas / forme mentale) + étirements (optionnel) */}
         <View style={{ gap: 10 }}>
           <Text style={styles.sectionHeading} accessibilityRole="header">RESSENTI DE LA SÉANCE</Text>
 
           <View style={styles.feelingCard}>
             <FeelingScaleRow
-              label="ÉNERGIE PHYSIQUE"
-              endLabels={['Épuisé', 'En forme']}
-              value={physicalFeeling}
-              onChange={setPhysicalFeeling}
+              label="SOMMEIL"
+              endLabels={['Mauvais', 'Excellent']}
+              value={sleepFeeling}
+              onChange={setSleepFeeling}
             />
 
             <FeelingScaleRow
-              label="MOTIVATION MENTALE"
+              label="REPAS"
+              endLabels={['Insuffisants', 'Parfaits']}
+              value={mealsFeeling}
+              onChange={setMealsFeeling}
+            />
+
+            <FeelingScaleRow
+              label="FORME MENTALE"
               endLabels={['Difficile', 'Au top']}
               value={mentalFeeling}
               onChange={setMentalFeeling}
