@@ -149,6 +149,7 @@ function buildSessionBilan(session: GroupedSession, feedback?: SessionFeedbackRo
   if (feedback?.sleepFeeling == null && feedback?.mealsFeeling == null && feedback?.physicalFeeling != null) {
     extras.push(`énergie ${feedback.physicalFeeling}/5`);
   }
+  if (feedback?.mentalFeeling != null) extras.push(`forme mentale ${feedback.mentalFeeling}/5`);
   if (feedback?.stretched) extras.push('étirements faits');
   if (feedback?.sharkAppeared) extras.push('🦈 le requin était là');
 
