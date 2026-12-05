@@ -37,7 +37,10 @@ const PLATE_DIMENSIONS: Record<number, { width: number; height: number; border?:
  */
 export function plateBreakdownA11yLabel(totalWeight: number, baseWeight: number, category: EquipmentCategory): string {
   const plates = getPlateBreakdownPerSide(totalWeight, baseWeight);
-  const weightPerSide = Math.round((Math.max(0, totalWeight - baseWeight) / 2) * 100) / 100;
+  // Dérivé des disques eux-mêmes (jamais recalculé indépendamment) : le chiffre affiché reste
+  // garanti cohérent avec ce qui est réellement représenté, même si la charge totale ne tombe
+  // pas exactement sur un multiple du plus petit disque.
+  const weightPerSide = plates.reduce((sum, p) => sum + p.weight * p.count, 0);
   const isFreeWeight = category === 'FREE_WEIGHT';
   if (plates.length === 0) return isFreeWeight ? 'Barre à vide, 20 kilos' : 'Machine à vide';
   const list = plates.map((p) => `${p.count} de ${fmtKg(p.weight)}`).join(', ');
@@ -52,8 +55,10 @@ export const PlateBreakdown: React.FC<PlateBreakdownProps> = ({
   techniqueCollar = false,
 }) => {
   const plates = getPlateBreakdownPerSide(totalWeight, baseWeight);
-  const weightToLoad = Math.max(0, totalWeight - baseWeight);
-  const weightPerSide = Math.round((weightToLoad / 2) * 100) / 100;
+  // Dérivé des disques eux-mêmes (jamais recalculé indépendamment) : voir le commentaire de
+  // plateBreakdownA11yLabel ci-dessus — évite un total affiché qui ne correspond plus aux
+  // disques réellement dessinés en dessous.
+  const weightPerSide = plates.reduce((sum, p) => sum + p.weight * p.count, 0);
   const isFreeWeight = category === 'FREE_WEIGHT';
 
   const summaryText = plates.map((p) => `${p.count} × ${fmtKg(p.weight)}`).join(' + ');
