@@ -180,6 +180,9 @@ export const SEED_EXERCISES: Exercise[] = [
   // --- LEGS ---
   // id 10 (HS Plate-Loaded Linear Leg Press) et id 13 (HS Plate-Loaded Seated Calf Raise)
   // retirés du catalogue : jamais faits, voir la migration de nettoyage dans db.ts.
+  // id 12 (HS Iso-Lateral Leg Curl) retiré à son tour, remplacé par le soulevé de terre roumain
+  // (id 19) — voir add_rdl_remove_legcurl_v1 dans db.ts, qui retire la séance active sans toucher
+  // à l'historique déjà enregistré sous cet id.
   {
     id: 11,
     workoutId: 3,
@@ -193,27 +196,27 @@ export const SEED_EXERCISES: Exercise[] = [
     muscleGroup: 'QUADRICEPS',
   },
   {
-    id: 12,
-    workoutId: 3,
-    name: 'HS Iso-Lateral Leg Curl',
-    category: 'HAMMER_STRENGTH',
-    minIncrement: 2.5,
-    baseWeight: 0,
-    orderIndex: 2,
-    defaultTargetReps: 8,
-    defaultStartingWeight: 35,
-    muscleGroup: 'ISCHIOS',
-  },
-  {
     id: 14,
     workoutId: 3,
     name: 'Squat barre libre (Finisher)',
     category: 'FREE_WEIGHT',
     minIncrement: 2.5,
     baseWeight: 20, // Barre olympique = 20 kg
-    orderIndex: 3,
+    orderIndex: 2,
     defaultTargetReps: 6,
     defaultStartingWeight: 70,
     muscleGroup: 'QUADRICEPS',
+  },
+  {
+    id: 19,
+    workoutId: 3,
+    name: 'Soulevé de terre roumain',
+    category: 'FREE_WEIGHT',
+    minIncrement: 2.5,
+    baseWeight: 20, // Barre olympique = 20 kg
+    orderIndex: 3,
+    defaultTargetReps: 8,
+    defaultStartingWeight: 85,
+    muscleGroup: 'ISCHIOS',
   },
 ];

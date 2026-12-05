@@ -633,6 +633,48 @@ export async function initDatabase(): Promise<void> {
     runOnceMigration(db, 'replay_heavier_reps_v1', 'rejeu de l\'historique (montée en double progression)', (database) => {
       recomputeProgression(database, null, false);
     });
+
+    // Remplace le leg curl par le soulevé de terre roumain dans la séance Legs, demandé après
+    // usage réel. L'historique du leg curl (workout_logs) n'est jamais touché, seuls l'exercice
+    // et son état de progression disparaissent de la liste active — même principe que
+    // cleanup_unused_exercises_v1 plus haut.
+    //
+    // Le soulevé de terre roumain lui-même peut déjà exister (créé manuellement en direct avant
+    // que cette migration n'existe) : recherché par nom plutôt que par id pour ne jamais écraser
+    // une charge/progression déjà acquise en vrai — seuls sa position et son groupe musculaire
+    // sont alors resynchronisés. S'il n'existe pas encore, il est créé avec les réglages du
+    // squat (même catégorie, même barre de 20 kg, même repos) et une charge de départ propre.
+    runOnceMigration(db, 'add_rdl_remove_legcurl_v1', 'remplace le leg curl par le soulevé de terre roumain', (database) => {
+      database.runSync('DELETE FROM exercise_progression_state WHERE exercise_id = ?;', [12]);
+      database.runSync('DELETE FROM exercises WHERE id = ?;', [12]);
+
+      // Squat passe en position 2 (juste après l'extension des jambes) pour laisser la 3 au
+      // soulevé de terre roumain, juste après lui.
+      database.runSync('UPDATE exercises SET order_index = 2 WHERE id = ?;', [14]);
+
+      const existing = database.getFirstSync<{ id: number }>(
+        'SELECT id FROM exercises WHERE workout_id = 3 AND name = ?;',
+        ['Soulevé de terre roumain']
+      );
+      if (existing) {
+        database.runSync(
+          'UPDATE exercises SET order_index = 3, muscle_group = COALESCE(muscle_group, ?) WHERE id = ?;',
+          ['ISCHIOS', existing.id]
+        );
+      } else {
+        database.runSync(
+          `INSERT INTO exercises
+          (id, workout_id, name, category, min_increment, base_weight, order_index, default_target_reps, default_starting_weight, default_sets_count,
+           mode, reps_min, reps_max, min_weight_kg, rest_seconds, muscle_group)
+          VALUES (19, 3, 'Soulevé de terre roumain', 'FREE_WEIGHT', 2.5, 20, 3, 8, 85, 3, 'CHARGE', 8, 8, 20, 150, 'ISCHIOS');`
+        );
+        database.runSync(
+          `INSERT OR IGNORE INTO exercise_progression_state
+           (exercise_id, planned_weights, consecutive_failures, current_weight, current_target_reps, sessions_without_success, is_calibrating)
+           VALUES (19, '[85]', 0, 85, 8, 0, 1);`
+        );
+      }
+    });
   } catch (error) {
     console.warn('Erreur initialisation SQLite, utilisation du mode mémoire de secours:', error);
     initMemoryFallback();
