@@ -142,7 +142,14 @@ function buildSessionBilan(session: GroupedSession, feedback?: SessionFeedbackRo
   else perf = 'Séance difficile, plusieurs séries sous l’objectif';
 
   const extras: string[] = [];
-  if (feedback?.physicalFeeling != null) extras.push(`énergie ${feedback.physicalFeeling}/5`);
+  if (feedback?.sleepFeeling != null) extras.push(`sommeil ${feedback.sleepFeeling}/5`);
+  if (feedback?.mealsFeeling != null) extras.push(`repas ${feedback.mealsFeeling}/5`);
+  // Ancien curseur "énergie physique" (avant le passage à sommeil + repas) : affiché seulement
+  // pour une séance d'avant le changement, qui n'a ni l'un ni l'autre des deux nouveaux.
+  if (feedback?.sleepFeeling == null && feedback?.mealsFeeling == null && feedback?.physicalFeeling != null) {
+    extras.push(`énergie ${feedback.physicalFeeling}/5`);
+  }
+  if (feedback?.mentalFeeling != null) extras.push(`forme mentale ${feedback.mentalFeeling}/5`);
   if (feedback?.stretched) extras.push('étirements faits');
   if (feedback?.sharkAppeared) extras.push('🦈 le requin était là');
 

@@ -388,12 +388,12 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
           <Text style={styles.subLabel} accessibilityRole="header">RÉCUPÉRATION PAR SPLIT</Text>
           <RecoveryGauges recovery={summary.recovery} />
           <Text style={[styles.subLabel, { marginTop: 14 }]} accessibilityRole="header">
-            ÉNERGIE AU BILAN · {summary.energy.length > 1 ? `${summary.energy.length} DERNIÈRES SÉANCES` : 'FIN DE SÉANCE'}
+            FORME AU BILAN · {summary.energy.length > 1 ? `${summary.energy.length} DERNIÈRES SÉANCES` : 'FIN DE SÉANCE'}
           </Text>
           {summary.energy.length >= 2 ? (
             <EnergySparkline values={summary.energy} trend={summary.energyTrend} />
           ) : (
-            <Text style={styles.hintText}>Note ton énergie au bilan de fin de séance pour suivre ta forme ici.</Text>
+            <Text style={styles.hintText}>Note ton sommeil et tes repas au bilan de fin de séance pour suivre ta forme ici.</Text>
           )}
 
           {/* PERF GLOBALE */}
