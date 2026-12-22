@@ -13,7 +13,7 @@ import React, { useEffect, useState } from 'react';
 import { ActivityIndicator, BackHandler, Platform, StyleSheet, Text, View } from 'react-native';
 import notifee from 'react-native-notify-kit';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
-import { getAppMetadata, initDatabase, setAppMetadata } from './src/database/db';
+import { clearSessionDraft, getAppMetadata, getSessionDraft, initDatabase, setAppMetadata } from './src/database/db';
 import { FreeWorkoutScreen } from './src/screens/FreeWorkoutScreen';
 import { HistoryScreen } from './src/screens/HistoryScreen';
 import { SplitSelectScreen } from './src/screens/SplitSelectScreen';
@@ -34,6 +34,8 @@ import {
 } from './src/utils/restTimerService';
 import { DialogHost } from './src/components/DialogHost';
 import { showDialog } from './src/utils/dialog';
+import { parseLocalDate } from './src/utils/format';
+import { draftSetCount, SessionDraft } from './src/utils/sessionDraft';
 
 const BATTERY_TIP_METADATA_KEY = 'battery_optimization_tip_shown';
 // Clé distincte (et affichée même chez les personnes ayant déjà vu le conseil batterie) :
@@ -58,9 +60,21 @@ interface WorkoutSummaryData {
   }[];
 }
 
+// Attente maximale au démarrage pour une mise à jour OTA (vérification ET téléchargement).
+const OTA_TIMEOUT_MS = 8000;
+
+/** Télécharge la mise à jour OTA s'il y en a une ; vrai si elle est prête à être appliquée. */
+async function downloadUpdate(): Promise<boolean> {
+  const result = await Updates.checkForUpdateAsync();
+  if (!result.isAvailable) return false;
+  await Updates.fetchUpdateAsync();
+  return true;
+}
+
 export default function App() {
   const [isDbReady, setIsDbReady] = useState(false);
-  const [fontsLoaded] = useFonts({
+  // Une police illisible ne doit pas bloquer l'appli : elle s'affiche alors avec celle du système.
+  const [fontsReady, fontsError] = useFonts({
     Petrona_600SemiBold,
     Manrope_500Medium,
     Manrope_600SemiBold,
@@ -68,10 +82,13 @@ export default function App() {
     Manrope_800ExtraBold,
     Anton_400Regular,
   });
+  const fontsLoaded = fontsReady || !!fontsError;
   const [currentScreen, setCurrentScreen] = useState<ScreenState>('SPLIT_SELECT');
 
   // Split choisi
   const [selectedWorkout, setSelectedWorkout] = useState<{ id: number; name: string } | null>(null);
+  // Séance interrompue que l'utilisateur a choisi de reprendre
+  const [resumeDraft, setResumeDraft] = useState<SessionDraft | null>(null);
 
   // Données du bilan
   const [lastSummaryData, setLastSummaryData] = useState<WorkoutSummaryData | null>(null);
@@ -82,15 +99,15 @@ export default function App() {
         // Vérifie et applique une éventuelle mise à jour OTA avant d'afficher l'app : par
         // défaut, expo-updates télécharge en arrière-plan mais n'applique qu'au PROCHAIN
         // lancement, ce qui donne l'impression que "rien ne change" après une mise à jour.
-        // Un timeout évite de bloquer l'appli si le réseau est absent ou lent.
+        // Le délai couvre aussi le téléchargement : avec un mauvais réseau, l'appli s'ouvre quand
+        // même, et une mise à jour finie de télécharger entre-temps s'applique au lancement suivant.
         if (!__DEV__ && Updates.isEnabled) {
           try {
-            const result = await Promise.race([
-              Updates.checkForUpdateAsync(),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000)),
+            const isUpdateReady = await Promise.race([
+              downloadUpdate(),
+              new Promise<boolean>((resolve) => setTimeout(() => resolve(false), OTA_TIMEOUT_MS)),
             ]);
-            if (result && result.isAvailable) {
-              await Updates.fetchUpdateAsync();
+            if (isUpdateReady) {
               await Updates.reloadAsync();
               return;
             }
@@ -177,6 +194,44 @@ export default function App() {
     showReliabilityTips();
   }, [isDbReady]);
 
+  const resumeSession = (draft: SessionDraft) => {
+    setResumeDraft(draft);
+    setSelectedWorkout({ id: draft.workoutId, name: draft.workoutName });
+    setCurrentScreen('LIVE');
+  };
+
+  // Séance commencée mais jamais terminée (appli fermée par Android, téléphone éteint…) : rien
+  // n'est supprimé sans un choix explicite. `onDiscard` : suite à donner une fois supprimée.
+  const askAboutDraft = (draft: SessionDraft, onDiscard?: () => void) => {
+    const n = draftSetCount(draft);
+    const day = parseLocalDate(draft.date).toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+    showDialog(
+      'Reprendre ta séance ?',
+      `Ta séance ${draft.workoutName} du ${day} n'a pas été terminée. ${
+        n > 1 ? `Les ${n} séries validées ont été gardées.` : 'La série validée a été gardée.'
+      }`,
+      [
+        { text: 'Reprendre la séance', onPress: () => resumeSession(draft) },
+        {
+          text: onDiscard ? 'La supprimer et commencer' : 'La supprimer',
+          style: 'destructive',
+          onPress: () => {
+            clearSessionDraft();
+            onDiscard?.();
+          },
+        },
+        { text: 'Plus tard', style: 'cancel' },
+      ]
+    );
+  };
+
+  const isAppReady = isDbReady && fontsLoaded;
+  useEffect(() => {
+    if (!isAppReady) return;
+    const draft = getSessionDraft();
+    if (draft) askAboutDraft(draft);
+  }, [isAppReady]);
+
   // Gestion du bouton retour physique / geste Android pour naviguer entre les écrans
   useEffect(() => {
     const onBackPress = () => {
@@ -197,7 +252,7 @@ export default function App() {
     return () => backHandler.remove();
   }, [currentScreen]);
 
-  if (!isDbReady || !fontsLoaded) {
+  if (!isAppReady) {
     return (
       <View style={styles.loadingContainer}>
         <ActivityIndicator size="large" color={THEME.colors.accent} />
@@ -209,8 +264,14 @@ export default function App() {
 
   // Choix du split (Push / Pull / Legs) : lance directement la séance.
   const handleSelectSplit = (wId: number, wName: string) => {
-    setSelectedWorkout({ id: wId, name: wName });
-    setCurrentScreen('LIVE');
+    const start = () => {
+      setResumeDraft(null);
+      setSelectedWorkout({ id: wId, name: wName });
+      setCurrentScreen('LIVE');
+    };
+    const draft = getSessionDraft();
+    if (draft) askAboutDraft(draft, start);
+    else start();
   };
 
   // Fin de séance
@@ -222,6 +283,7 @@ export default function App() {
   // Quitter ou réinitialiser
   const handleResetToHome = () => {
     setSelectedWorkout(null);
+    setResumeDraft(null);
     setCurrentScreen('SPLIT_SELECT');
   };
 
@@ -243,6 +305,7 @@ export default function App() {
           <FreeWorkoutScreen
             workoutId={selectedWorkout.id}
             workoutName={selectedWorkout.name}
+            resumeDraft={resumeDraft}
             onFinishSession={handleFinishSession}
             onQuitSession={handleResetToHome}
           />

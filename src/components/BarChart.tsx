@@ -28,8 +28,8 @@ const TOP_RADIUS = 6;
 const BOTTOM_RADIUS = 2;
 // Largeur mini d'une étiquette d'axe en 11 px ("27/10") : quand les colonnes sont plus
 // étroites, on n'affiche qu'une étiquette sur deux (ou trois…), en partant de la dernière barre.
-export const MIN_AXIS_LABEL_WIDTH = 34;
-export const AXIS_LABEL_BOX = 44;
+const MIN_AXIS_LABEL_WIDTH = 34;
+const AXIS_LABEL_BOX = 44;
 
 // Rectangle à coins indépendants (SVG <rect rx> ne supporte qu'un rayon uniforme) :
 // coins du haut plus arrondis que ceux du bas, pour des barres en forme de "pilule" aplatie.
@@ -52,9 +52,9 @@ function roundedBarPath(x: number, y: number, width: number, height: number): st
 
 /**
  * Ligne de valeur au-dessus d'un graphique : la sélection en cours, sinon la dernière valeur
- * suivie de sa précision (si `lastCaption` est fourni). Partagée avec LineChart.
+ * suivie de sa précision (si `lastCaption` est fourni).
  */
-export const ChartValueRow: React.FC<{
+const ChartValueRow: React.FC<{
   data: ChartDatum[];
   selectedIdx: number | null;
   valueText: (v: number) => string;
@@ -150,7 +150,7 @@ export const BarChart: React.FC<BarChartProps> = ({ data, height = 120, formatVa
   );
 };
 
-export const chartStyles = StyleSheet.create({
+const chartStyles = StyleSheet.create({
   labelsRow: {
     height: 16,
     marginTop: 4,

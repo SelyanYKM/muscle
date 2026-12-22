@@ -93,7 +93,7 @@ test('energyTrend', () => {
 test('buildRestAdvice', () => {
   assert.equal(buildRestAdvice({ weekCount: 3, goal: 4, consecutiveDays: 2, energy: 'flat', trainedToday: false }), null);
   assert.deepEqual(buildRestAdvice({ weekCount: 5, goal: 4, consecutiveDays: 3, energy: 'down', trainedToday: false }), {
-    reasons: ['5 séances sur 4', '3 jours d’affilée', 'énergie en baisse'],
+    reasons: ['5 séances sur 4', '3 jours d’affilée', 'forme en baisse'],
     trainedToday: false,
   });
   assert.deepEqual(buildRestAdvice({ weekCount: 1, goal: 1, consecutiveDays: 1, energy: null, trainedToday: true }), {

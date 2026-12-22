@@ -148,7 +148,12 @@ export const RestTimerOverlay: React.FC<RestTimerOverlayProps> = ({
     // Module natif dédié (SoundPool, voir modules/rest-alarm-sound) : seul mécanisme testé qui ne
     // coupe pas la musique/vidéo en cours (expo-audio et un son de notification "Alarme" coupaient
     // la musique, ou ne jouaient aucun son — voir restTimerService.ts).
-    RestAlarmSound.playAlarm();
+    // Un son qui échoue ne doit pas empêcher la fin du repos (l'écran resterait bloqué).
+    try {
+      RestAlarmSound.playAlarm();
+    } catch (error) {
+      console.error('Erreur son de fin de repos:', error);
+    }
     AccessibilityInfo.announceForAccessibility('Repos terminé');
     onFinishRef.current();
   };

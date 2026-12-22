@@ -1,35 +1,26 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Animated,
   Dimensions,
-  Image,
   PanResponder,
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
   View
 } from 'react-native';
-import { File } from 'expo-file-system';
 import {
   DashboardSummary,
-  deleteBodyWeightEntry,
   formatLocalDate,
-  getBodyWeightLogs,
-  saveBodyWeightEntry,
   setWeeklyGoal,
   WEEKLY_GOAL_MAX,
   WEEKLY_GOAL_MIN,
 } from '../database/db';
 import { THEME } from '../theme';
-import { BodyWeightEntry } from '../types';
-import { pickBodyWeightPhoto } from '../utils/bodyPhoto';
 import { fmtKg, parseLocalDate } from '../utils/format';
-import { triggerLightHaptic, triggerMediumHaptic } from '../utils/haptics';
+import { triggerLightHaptic } from '../utils/haptics';
 import { daysBetween, ExerciseTrend, TopSet } from '../utils/progressStats';
 import { BarChart } from './BarChart';
-import { LineChart } from './LineChart';
 import {
   EnergySparkline,
   GoalRing,
@@ -42,7 +33,6 @@ import {
 } from './ProgressWidgets';
 import { BottomSheet } from './BottomSheet';
 import { Icon } from './Icon';
-import { showDialog } from '../utils/dialog';
 
 const SCREEN_HEIGHT = Dimensions.get('window').height;
 const PEEK_HEIGHT = 108;
@@ -75,11 +65,6 @@ function formatWeekLabel(weekStartISO: string): string {
   } catch {
     return weekStartISO;
   }
-}
-
-/** Arrondi au dixième, pour les poids calculés (bornes d'axe, écarts) : 0,1 + 0,2 ≠ 0,3. */
-function round1(v: number): number {
-  return Math.round(v * 10) / 10;
 }
 
 /** "4 520" : séparateur de milliers français. */
@@ -124,13 +109,6 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
   const isExpandedRef = useRef(false);
   const dragStartRef = useRef(0);
 
-  // Suivi du poids de corps : chargé une fois au montage, indépendant de `summary` (recalculé à
-  // chaque ouverture du split-select — pas besoin d'y mêler ce qui n'en fait pas partie).
-  const [bodyWeightLogs, setBodyWeightLogs] = useState<BodyWeightEntry[]>([]);
-  const [isAddWeightOpen, setIsAddWeightOpen] = useState(false);
-  const [newWeightText, setNewWeightText] = useState('');
-  const [newWeightPhotoUri, setNewWeightPhotoUri] = useState<string | null>(null);
-  const [isPickingPhoto, setIsPickingPhoto] = useState(false);
   const [isGoalOpen, setIsGoalOpen] = useState(false);
   const [isProgressionOpen, setIsProgressionOpen] = useState(false);
 
@@ -140,68 +118,6 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
     triggerLightHaptic();
     setWeeklyGoal(next);
     onDataChange?.();
-  };
-
-  useEffect(() => {
-    setBodyWeightLogs(getBodyWeightLogs());
-  }, []);
-
-  const openAddWeightSheet = () => {
-    triggerLightHaptic();
-    const lastEntry = bodyWeightLogs[bodyWeightLogs.length - 1];
-    setNewWeightText(lastEntry ? fmtKg(lastEntry.weight) : '');
-    setNewWeightPhotoUri(null);
-    setIsAddWeightOpen(true);
-  };
-
-  const handlePickWeightPhoto = async (source: 'camera' | 'library') => {
-    if (isPickingPhoto) return;
-    setIsPickingPhoto(true);
-    try {
-      const uri = await pickBodyWeightPhoto(source, formatLocalDate(new Date()));
-      if (uri) setNewWeightPhotoUri(uri);
-    } finally {
-      setIsPickingPhoto(false);
-    }
-  };
-
-  const handleSaveWeight = () => {
-    const weight = parseFloat(newWeightText.replace(',', '.'));
-    if (!weight || weight <= 0) {
-      showDialog('Poids invalide', 'Renseigne un poids valide.');
-      return;
-    }
-    triggerMediumHaptic();
-    const date = formatLocalDate(new Date());
-    saveBodyWeightEntry(date, weight, newWeightPhotoUri);
-    setBodyWeightLogs(getBodyWeightLogs());
-    setIsAddWeightOpen(false);
-  };
-
-  const confirmDeleteWeightEntry = (entry: BodyWeightEntry) => {
-    showDialog(
-      'Supprimer cette pesée ?',
-      `La pesée du ${formatWeekLabel(entry.date)} (${fmtKg(entry.weight)} kg) sera supprimée${entry.photoUri ? ', photo comprise' : ''}.`,
-      [
-        { text: 'Annuler', style: 'cancel' },
-        {
-          text: 'Supprimer',
-          style: 'destructive',
-          onPress: () => {
-            triggerLightHaptic();
-            deleteBodyWeightEntry(entry.date);
-            if (entry.photoUri) {
-              try {
-                new File(entry.photoUri).delete();
-              } catch (error) {
-                console.error('Erreur suppression photo poids de corps:', error);
-              }
-            }
-            setBodyWeightLogs(getBodyWeightLogs());
-          },
-        },
-      ]
-    );
   };
 
   const snapTo = (expand: boolean) => {
@@ -257,21 +173,6 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
   const lastRest = formatRestDay(summary.lastRestDate);
   const { up, flat, down } = summary.progression;
   const volumeTrend = summary.volumeTrendPercent;
-  const bodyWeightChartData = bodyWeightLogs.map((e) => ({
-    label: formatWeekLabel(e.date),
-    axisLabel: formatShortDate(e.date),
-    value: e.weight,
-  }));
-  // Légende de la dernière pesée : l'écart depuis la première pesée affichée.
-  const bodyWeightCaption = (() => {
-    if (bodyWeightLogs.length < 2) return 'dernière pesée';
-    const first = bodyWeightLogs[0];
-    const delta = round1(bodyWeightLogs[bodyWeightLogs.length - 1].weight - first.weight);
-    const since = `depuis le ${formatShortDate(first.date)}`;
-    if (delta === 0) return `stable ${since}`;
-    return `${delta > 0 ? '+' : '−'}${fmtKg(Math.abs(delta))} kg ${since}`;
-  })();
-
   return (
     <>
       {/* Fond assombri derrière la feuille, uniquement cliquable (pour refermer) une fois dépliée */}
@@ -388,12 +289,12 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
           <Text style={styles.subLabel} accessibilityRole="header">RÉCUPÉRATION PAR SPLIT</Text>
           <RecoveryGauges recovery={summary.recovery} />
           <Text style={[styles.subLabel, { marginTop: 14 }]} accessibilityRole="header">
-            ÉNERGIE AU BILAN · {summary.energy.length > 1 ? `${summary.energy.length} DERNIÈRES SÉANCES` : 'FIN DE SÉANCE'}
+            FORME AU BILAN · {summary.energy.length > 1 ? `${summary.energy.length} DERNIÈRES SÉANCES` : 'FIN DE SÉANCE'}
           </Text>
           {summary.energy.length >= 2 ? (
             <EnergySparkline values={summary.energy} trend={summary.energyTrend} />
           ) : (
-            <Text style={styles.hintText}>Note ton énergie au bilan de fin de séance pour suivre ta forme ici.</Text>
+            <Text style={styles.hintText}>Note ton sommeil et tes repas au bilan de fin de séance pour suivre ta forme ici.</Text>
           )}
 
           {/* PERF GLOBALE */}
@@ -429,7 +330,7 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
                 accessibilityRole="button"
                 accessibilityLabel="Détail des exercices en progression"
               >
-                <Text style={styles.bwAddLink}>Détail</Text>
+                <Text style={styles.headerLink}>Détail</Text>
               </TouchableOpacity>
             )}
           </View>
@@ -493,77 +394,14 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
             </>
           )}
 
-          {/* Poids de corps (optionnellement accompagné d'une photo) */}
-          <View style={styles.sectionGap}>
-            <View style={styles.bwHeaderRow}>
-              <Text style={styles.sectionLabel} accessibilityRole="header">POIDS DE CORPS</Text>
-              <TouchableOpacity
-                style={styles.bwAddBtn}
-                onPress={openAddWeightSheet}
-                activeOpacity={0.8}
-                hitSlop={{ top: 14, bottom: 14, left: 10, right: 10 }}
-                accessibilityRole="button"
-                accessibilityLabel="Ajouter une pesée"
-              >
-                <Icon name="plus" size={13} color={THEME.colors.accentStrong} strokeWidth={2.4} />
-                <Text style={styles.bwAddLink}>Ajouter</Text>
-              </TouchableOpacity>
-            </View>
-
-            {bodyWeightLogs.length === 0 ? (
-              <Text style={styles.bwEmptyText}>Pas encore de pesée enregistrée.</Text>
-            ) : (
-              <>
-                {/* Courbe à axe resserré : en barres partant de 0, quelques centaines de grammes
-                    d'écart restaient invisibles. */}
-                <LineChart
-                  data={bodyWeightChartData}
-                  padding={0.3}
-                  formatValue={(v) => `${fmtKg(round1(v))} kg`}
-                  formatAxis={(v) => fmtKg(round1(v))}
-                  lastCaption={bodyWeightCaption}
-                />
-                {/* Dernières pesées : chacune supprimable (photo comprise), pas seulement
-                    celles avec photo — sinon impossible de corriger une pesée sans photo. */}
-                <View style={styles.bwEntriesList}>
-                  {bodyWeightLogs
-                    .slice(-8)
-                    .reverse()
-                    .map((e, idx) => (
-                      <View key={e.date} style={[styles.bwEntryRow, idx > 0 && styles.bwEntryRowDivider]}>
-                        {e.photoUri ? (
-                          <Image source={{ uri: e.photoUri }} style={styles.bwEntryThumb} />
-                        ) : (
-                          <View style={styles.bwEntryThumb} />
-                        )}
-                        <View style={styles.bwEntryTextCol}>
-                          <Text style={styles.bwEntryWeight}>{fmtKg(e.weight)} kg</Text>
-                          <Text style={styles.bwEntryDate}>{formatWeekLabel(e.date)}</Text>
-                        </View>
-                        <TouchableOpacity
-                          onPress={() => confirmDeleteWeightEntry(e)}
-                          hitSlop={{ top: 15, bottom: 15, left: 15, right: 15 }}
-                          activeOpacity={0.6}
-                          accessibilityRole="button"
-                          accessibilityLabel={`Supprimer la pesée du ${formatWeekLabel(e.date)}, ${fmtKg(e.weight)} kilos`}
-                        >
-                          <Icon name="x" size={14} color={THEME.colors.textSecondary} />
-                        </TouchableOpacity>
-                      </View>
-                    ))}
-                </View>
-              </>
-            )}
-          </View>
-
         </ScrollView>
         </Animated.View>
       </Animated.View>
 
       {/* FEUILLE : DÉTAIL DES EXERCICES EN PROGRESSION */}
       <BottomSheet visible={isProgressionOpen} onClose={() => setIsProgressionOpen(false)}>
-        <Text style={styles.bwSheetTitle} accessibilityRole="header">Exercices sur 4 semaines</Text>
-        <Text style={styles.bwSheetSubtitle}>Série la plus lourde de la dernière séance, comparée à celle d’il y a 4 semaines.</Text>
+        <Text style={styles.subSheetTitle} accessibilityRole="header">Exercices sur 4 semaines</Text>
+        <Text style={styles.subSheetSubtitle}>Série la plus lourde de la dernière séance, comparée à celle d’il y a 4 semaines.</Text>
         <ScrollView style={styles.progressionList} showsVerticalScrollIndicator={false}>
           {summary.progression.items.map((it, idx) => (
             <View
@@ -584,15 +422,15 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
             </View>
           ))}
         </ScrollView>
-        <TouchableOpacity style={styles.bwSaveBtn} onPress={() => setIsProgressionOpen(false)} activeOpacity={0.85} accessibilityRole="button">
-          <Text style={styles.bwSaveBtnText}>Fermer</Text>
+        <TouchableOpacity style={styles.sheetBtn} onPress={() => setIsProgressionOpen(false)} activeOpacity={0.85} accessibilityRole="button">
+          <Text style={styles.sheetBtnText}>Fermer</Text>
         </TouchableOpacity>
       </BottomSheet>
 
       {/* FEUILLE : OBJECTIF DE LA SEMAINE */}
       <BottomSheet visible={isGoalOpen} onClose={() => setIsGoalOpen(false)} maxHeightPercent={60}>
-        <Text style={styles.bwSheetTitle} accessibilityRole="header">Objectif de la semaine</Text>
-        <Text style={styles.bwSheetSubtitle}>Séances visées par semaine. Une fois atteint, l’accueil te conseille du repos.</Text>
+        <Text style={styles.subSheetTitle} accessibilityRole="header">Objectif de la semaine</Text>
+        <Text style={styles.subSheetSubtitle}>Séances visées par semaine. Une fois atteint, l’accueil te conseille du repos.</Text>
         <View style={styles.goalStepper}>
           <TouchableOpacity
             style={[styles.goalStepBtn, goal <= WEEKLY_GOAL_MIN && styles.goalStepBtnDisabled]}
@@ -627,74 +465,11 @@ export const DashboardSheet: React.FC<DashboardSheetProps> = ({ summary, onExpan
             <Text style={styles.goalStepBtnText}>+</Text>
           </TouchableOpacity>
         </View>
-        <TouchableOpacity style={styles.bwSaveBtn} onPress={() => setIsGoalOpen(false)} activeOpacity={0.85} accessibilityRole="button">
-          <Text style={styles.bwSaveBtnText}>OK</Text>
+        <TouchableOpacity style={styles.sheetBtn} onPress={() => setIsGoalOpen(false)} activeOpacity={0.85} accessibilityRole="button">
+          <Text style={styles.sheetBtnText}>OK</Text>
         </TouchableOpacity>
       </BottomSheet>
 
-      {/* FEUILLE : AJOUTER UNE PESÉE (poids du jour + photo optionnelle) */}
-      <BottomSheet visible={isAddWeightOpen} onClose={() => setIsAddWeightOpen(false)} maxHeightPercent={65} avoidKeyboard>
-        <Text style={styles.bwSheetTitle} accessibilityRole="header">Ajouter une pesée</Text>
-        <Text style={styles.bwSheetSubtitle}>Aujourd'hui</Text>
-
-        <Text style={styles.sectionLabel} accessibilityRole="header">POIDS (KG)</Text>
-        <TextInput
-          style={styles.bwWeightInput}
-          value={newWeightText}
-          onChangeText={setNewWeightText}
-          keyboardType="decimal-pad"
-          placeholder="72,5"
-          placeholderTextColor={THEME.colors.textMuted}
-          accessibilityLabel="Poids en kilos"
-        />
-
-        <Text style={[styles.sectionLabel, { marginTop: 16 }]} accessibilityRole="header">PHOTO (OPTIONNEL)</Text>
-        {newWeightPhotoUri ? (
-          <View style={styles.bwPhotoPreviewRow}>
-            <Image source={{ uri: newWeightPhotoUri }} style={styles.bwPhotoPreview} />
-            <TouchableOpacity
-              onPress={() => setNewWeightPhotoUri(null)}
-              hitSlop={{ top: 14, bottom: 14, left: 10, right: 10 }}
-              accessibilityRole="button"
-              accessibilityLabel="Retirer la photo"
-            >
-              <Text style={styles.bwRemovePhotoText}>Retirer</Text>
-            </TouchableOpacity>
-          </View>
-        ) : (
-          <View style={styles.bwPhotoBtnRow}>
-            <TouchableOpacity
-              style={styles.bwPhotoBtn}
-              onPress={() => handlePickWeightPhoto('camera')}
-              disabled={isPickingPhoto}
-              activeOpacity={0.8}
-              accessibilityRole="button"
-              accessibilityLabel="Prendre une photo"
-              accessibilityState={{ disabled: isPickingPhoto, busy: isPickingPhoto }}
-            >
-              <Text style={styles.bwPhotoBtnText}>{isPickingPhoto ? '...' : 'Appareil photo'}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={styles.bwPhotoBtn}
-              onPress={() => handlePickWeightPhoto('library')}
-              disabled={isPickingPhoto}
-              activeOpacity={0.8}
-              accessibilityRole="button"
-              accessibilityLabel="Choisir une photo dans la galerie"
-              accessibilityState={{ disabled: isPickingPhoto, busy: isPickingPhoto }}
-            >
-              <Text style={styles.bwPhotoBtnText}>{isPickingPhoto ? '...' : 'Galerie'}</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-
-        <TouchableOpacity style={styles.bwSaveBtn} onPress={handleSaveWeight} activeOpacity={0.85} accessibilityRole="button">
-          <Text style={styles.bwSaveBtnText}>Enregistrer</Text>
-        </TouchableOpacity>
-        <TouchableOpacity style={styles.bwCancelBtn} onPress={() => setIsAddWeightOpen(false)} activeOpacity={0.8} accessibilityRole="button">
-          <Text style={styles.bwCancelBtnText}>Annuler</Text>
-        </TouchableOpacity>
-      </BottomSheet>
     </>
   );
 };
@@ -1048,124 +823,24 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: THEME.colors.accentStrong,
   },
-  bwHeaderRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  bwAddBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  bwAddLink: {
+  headerLink: {
     fontFamily: THEME.fonts.sans,
     fontSize: 12,
     color: THEME.colors.accentStrong,
   },
-  bwEmptyText: {
-    fontFamily: THEME.fonts.sans,
-    fontSize: 12,
-    color: THEME.colors.textSecondary,
-    fontStyle: 'italic',
-  },
-  bwEntriesList: {
-    backgroundColor: THEME.colors.cardInner,
-    borderRadius: THEME.radius.card,
-    paddingHorizontal: 14,
-    marginTop: 10,
-  },
-  bwEntryRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    paddingVertical: 8,
-  },
-  bwEntryRowDivider: {
-    borderTopWidth: 1,
-    borderTopColor: THEME.colors.hairline,
-  },
-  bwEntryThumb: {
-    width: 34,
-    height: 44,
-    borderRadius: 8,
-    backgroundColor: THEME.colors.cardBg,
-  },
-  bwEntryTextCol: {
-    flex: 1,
-  },
-  bwEntryWeight: {
-    fontFamily: THEME.fonts.sansHeavy,
-    fontSize: 13,
-    color: THEME.colors.textPrimary,
-  },
-  bwEntryDate: {
-    fontFamily: THEME.fonts.sansSemi,
-    fontSize: 11,
-    color: THEME.colors.textSecondary,
-    marginTop: 1,
-  },
-  bwSheetTitle: {
+  subSheetTitle: {
     fontFamily: THEME.fonts.serif,
     fontSize: 26,
     color: THEME.colors.textPrimary,
   },
-  bwSheetSubtitle: {
+  subSheetSubtitle: {
     fontFamily: THEME.fonts.sansSemi,
     fontSize: 12,
     color: THEME.colors.textSecondary,
     marginTop: 2,
     marginBottom: 14,
   },
-  bwWeightInput: {
-    height: 52,
-    backgroundColor: THEME.colors.bg,
-    color: THEME.colors.textPrimary,
-    fontFamily: THEME.fonts.sans,
-    fontSize: 16,
-    paddingHorizontal: 14,
-    borderRadius: THEME.radius.inner,
-    borderWidth: 1,
-    borderColor: THEME.colors.cardBorder,
-    marginTop: 6,
-  },
-  bwPhotoBtnRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginTop: 6,
-  },
-  bwPhotoBtn: {
-    flex: 1,
-    height: 46,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: THEME.colors.cardInner,
-    borderRadius: THEME.radius.inner,
-  },
-  bwPhotoBtnText: {
-    fontFamily: THEME.fonts.sans,
-    fontSize: 13,
-    color: THEME.colors.textPrimary,
-  },
-  bwPhotoPreviewRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    marginTop: 6,
-  },
-  bwPhotoPreview: {
-    width: 64,
-    height: 84,
-    borderRadius: THEME.radius.inner,
-    backgroundColor: THEME.colors.cardInner,
-  },
-  bwRemovePhotoText: {
-    fontFamily: THEME.fonts.sans,
-    fontSize: 12,
-    color: THEME.colors.feelingHardText,
-  },
-  bwSaveBtn: {
+  sheetBtn: {
     height: 54,
     backgroundColor: THEME.colors.textPrimary,
     borderRadius: THEME.radius.pill,
@@ -1174,21 +849,9 @@ const styles = StyleSheet.create({
     marginTop: 20,
     marginBottom: 8,
   },
-  bwSaveBtnText: {
+  sheetBtnText: {
     fontFamily: THEME.fonts.sansHeavy,
     color: '#FFFFFF',
     fontSize: 14,
-  },
-  bwCancelBtn: {
-    paddingVertical: 13,
-    borderRadius: THEME.radius.pill,
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: THEME.colors.cardBorder,
-  },
-  bwCancelBtnText: {
-    fontFamily: THEME.fonts.sans,
-    color: THEME.colors.textSecondary,
-    fontSize: 13,
   },
 });

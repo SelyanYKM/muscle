@@ -5,7 +5,7 @@ import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import Svg, { Circle, Line, Path, Polyline } from 'react-native-svg';
 import { SplitRecovery } from '../database/db';
 import { THEME } from '../theme';
-import { parseLocalDate } from '../utils/format';
+import { fmtKg, parseLocalDate } from '../utils/format';
 import { CalendarDay, CalendarWeek, Trend } from '../utils/progressStats';
 import { Icon } from './Icon';
 
@@ -240,7 +240,7 @@ export const EnergySparkline: React.FC<{ values: number[]; trend: Trend | null }
     <View
       style={styles.energyRow}
       accessible
-      accessibilityLabel={`Énergie notée au bilan : ${last} sur 5 à la dernière séance${trend ? `, ${TREND_TEXT[trend]}` : ''}`}
+      accessibilityLabel={`Forme notée au bilan : ${fmtKg(last)} sur 5 à la dernière séance${trend ? `, ${TREND_TEXT[trend]}` : ''}`}
     >
       <View style={{ flex: 1, height: h }} onLayout={(e) => setWidth(Math.floor(e.nativeEvent.layout.width))}>
         {width > 0 && (
@@ -269,7 +269,7 @@ export const EnergySparkline: React.FC<{ values: number[]; trend: Trend | null }
       </View>
       <View style={styles.energyValueCol}>
         <Text style={styles.energyValue}>
-          {last}
+          {fmtKg(last)}
           <Text style={styles.energyMax}>/5</Text>
         </Text>
         {trend && (

@@ -22,13 +22,13 @@ Application mobile Android, 100 % hors-ligne, pour suivre un programme Push / Pu
 Détail des règles : voir [Algorithme de progression](#-algorithme-de-progression).
 
 **Bilan & historique**
+- Séance en cours enregistrée à chaque série validée : si Android ferme l'appli, l'accueil propose de la reprendre.
 - Fin de séance : statut et prochaine charge par exercice, ressenti mental/physique et étirements (optionnel).
 - Historique groupé par mois, une feuille unique pour tout modifier d'une séance passée (programme, exercices, séries), mini phrase bilan générée automatiquement par séance.
-- Export de l'historique en texte lisible, et sauvegarde/restauration complète en JSON (catalogue, historique, progression, ressentis, poids de corps) via le partage natif — aucune synchronisation cloud intégrée.
+- Export de l'historique en texte lisible, et sauvegarde/restauration complète en JSON (catalogue, historique, progression, ressentis) via le partage natif — aucune synchronisation cloud intégrée.
 
 **Suivi**
 - Tiroir de stats sur l'accueil : volume et régularité par semaine, répartition du volume par groupe musculaire, courbe de force estimée (formule Epley) sur les exercices barre libre, records personnels.
-- Suivi du poids de corps avec photo optionnelle (appareil photo ou galerie), entrées supprimables.
 
 **Catalogue**
 - Exercices Hammer Strength (machines), finishers barre libre, exercices poulie — catalogue géré en base, modifiable (ajout/suppression) directement dans l'app.
@@ -150,7 +150,6 @@ mooscles/
 │       ├── restTimerService.ts     # Alerte de repos de secours (expo-notifications)
 │       ├── restTimerNotifee.ts     # Notification de repos live (react-native-notify-kit)
 │       ├── backup.ts               # Export/import JSON complet
-│       ├── bodyPhoto.ts            # Capture/copie de photo (poids de corps)
 │       ├── exportHistory.ts        # Export texte de l'historique
 │       └── format.ts               # Formatage poids/dates partagé
 ├── App.tsx                         # Point d'entrée principal

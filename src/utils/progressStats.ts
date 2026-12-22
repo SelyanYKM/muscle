@@ -195,7 +195,7 @@ export function daysSinceBySplit(byDate: Map<string, number[]>, todayISO: string
 }
 
 /**
- * Tendance de l'énergie notée au bilan : moyenne des dernières notes contre celle des notes
+ * Tendance de la forme notée au bilan : moyenne des dernières notes contre celle des notes
  * d'avant (jusqu'à 3 de chaque côté). Null sous 4 notes, trop peu pour parler de tendance.
  */
 export function energyTrend(values: number[]): Trend | null {
@@ -219,7 +219,7 @@ export function buildRestAdvice(params: {
   const reasons: string[] = [];
   if (params.weekCount >= params.goal) reasons.push(`${params.weekCount} séance${params.weekCount > 1 ? 's' : ''} sur ${params.goal}`);
   if (params.consecutiveDays >= 3) reasons.push(`${params.consecutiveDays} jours d’affilée`);
-  if (params.energy === 'down') reasons.push('énergie en baisse');
+  if (params.energy === 'down') reasons.push('forme en baisse');
   return reasons.length > 0 ? { reasons, trainedToday: params.trainedToday } : null;
 }
 

@@ -17,17 +17,22 @@ export const DialogHost: React.FC = () => {
   const [queue, setQueue] = useState<DialogRequest[]>([]);
   const [isClosing, setIsClosing] = useState(false);
   const pendingAction = useRef<(() => void) | undefined>(undefined);
+  const isClosingRef = useRef(false);
 
   useEffect(() => registerDialogHost((request) => setQueue((q) => [...q, request])), []);
 
   const current = isClosing ? null : queue[0] ?? null;
 
   const close = (action?: () => void) => {
+    // Un second appui pendant la fermeture ferait sauter la boîte suivante de la file.
+    if (isClosingRef.current) return;
+    isClosingRef.current = true;
     pendingAction.current = action;
     setIsClosing(true);
     setTimeout(() => {
       setQueue((q) => q.slice(1));
       setIsClosing(false);
+      isClosingRef.current = false;
       const run = pendingAction.current;
       pendingAction.current = undefined;
       run?.();
