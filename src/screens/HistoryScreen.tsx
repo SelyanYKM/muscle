@@ -18,14 +18,12 @@ import { FEELING_INK, FEELING_LABEL, resolveFeelingLabel } from '../constants/fe
 import {
   clearAllWorkoutLogs,
   countWorkoutSessions,
-  deleteExerciseFromSession,
   deleteWorkoutSession,
   getAllSessionFeedback,
   getLogsForRecentSessions,
-  insertExerciseLogsForSession,
   recomputeProgressionForExerciseNames,
+  saveSessionCorrection,
   SessionFeedbackRow,
-  updateWorkoutSessionType,
 } from '../database/db';
 import { THEME } from '../theme';
 import { Feeling, WorkoutLogEntry } from '../types';
@@ -218,7 +216,7 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({ onBack }) => {
 
     const sessionMap = new Map<string, GroupedSession>();
 
-    // getRecentLogs() renvoie les logs du plus récent au plus ancien (nécessaire pour ne garder
+    // getLogsForRecentSessions() renvoie les logs du plus récent au plus ancien (nécessaire pour ne garder
     // que les N derniers, tous séances confondues) ; on reparcourt ici en ordre chronologique
     // (ascendant) pour que les exercices et séries s'empilent déjà dans le bon ordre à
     // l'intérieur de chaque séance. Seul l'ordre des SÉANCES elles-mêmes doit rester
@@ -515,10 +513,6 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({ onBack }) => {
   };
 
   // Enregistre tout d'un coup : programme, puis séries de chaque exercice modifié/retiré.
-  // Toutes les suppressions (par ancien nom) sont faites AVANT toute insertion (par nom final) :
-  // si un exercice est renommé vers le nom d'origine d'un autre (modifié ou retiré), traiter
-  // delete+insert exercice par exercice effacerait les lignes tout juste insérées pour le
-  // premier dès que le second est traité — d'où cette passe en deux temps.
   const saveAllSessionChanges = () => {
     if (!editingSession) return;
     const { date, originalWorkoutId, workoutId, exercises, removedExerciseNames } = editingSession;
@@ -529,22 +523,23 @@ export const HistoryScreen: React.FC<HistoryScreenProps> = ({ onBack }) => {
     }
     triggerMediumHaptic();
 
-    if (workoutId !== originalWorkoutId) {
-      updateWorkoutSessionType(date, originalWorkoutId, workoutId);
-    }
-    for (const ex of exercises) {
-      deleteExerciseFromSession(date, workoutId, ex.originalName);
-    }
-    for (const name of removedExerciseNames) {
-      deleteExerciseFromSession(date, workoutId, name);
-    }
-    for (const ex of exercises) {
-      // Ressentis recalculés depuis les reps, comme en séance (les anciens "Juste" compris).
-      const sets = ex.sets.map((s) => {
-        const feeling = feelingFromReps(s.repsDone, s.repsTarget);
-        return { ...s, feeling, markedEasy: !!s.markedEasy && feeling === 'EASY' };
-      });
-      insertExerciseLogsForSession(date, workoutId, ex.name.trim(), sets);
+    const saved = saveSessionCorrection({
+      date,
+      originalWorkoutId,
+      workoutId,
+      replacedExerciseNames: [...exercises.map((ex) => ex.originalName), ...removedExerciseNames],
+      exercises: exercises.map((ex) => ({
+        name: ex.name.trim(),
+        // Ressentis recalculés depuis les reps, comme en séance (les anciens "Juste" compris).
+        sets: ex.sets.map((s) => {
+          const feeling = feelingFromReps(s.repsDone, s.repsTarget);
+          return { ...s, feeling, markedEasy: !!s.markedEasy && feeling === 'EASY' };
+        }),
+      })),
+    });
+    if (!saved) {
+      showDialog('Modifications non enregistrées', "L'enregistrement a échoué. Ta séance d'origine est intacte : réessaie dans un instant.");
+      return;
     }
     // La progression ne dépend que de l'historique : on la recalcule pour chaque exercice
     // touché, sous son nom d'avant comme d'après la correction.

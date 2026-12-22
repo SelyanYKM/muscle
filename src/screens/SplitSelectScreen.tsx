@@ -1,6 +1,7 @@
 import { LinearGradient } from 'expo-linear-gradient';
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AppState,
   Image,
   Pressable,
   StyleSheet,
@@ -14,9 +15,10 @@ import { Icon } from '../components/Icon';
 import { SPLIT_LETTERS, SPLIT_SUBTITLES } from '../constants/splits';
 import {
   dismissRestBannerForToday,
+  formatLocalDate,
   getDashboardSummary,
   getExercisesForWorkout,
-  getRecentLogs,
+  getLastSessionDates,
   getWorkouts,
   isRestBannerDismissedToday,
 } from '../database/db';
@@ -56,12 +58,7 @@ function formatLastSessionMetaA11y(days: number | null): string {
 // Charge réelle (nb d'exercices du catalogue + dernière séance) par split, pour la méta
 // affichée sur chaque carte et pour déterminer le split "à suivre" (le plus en retard).
 function getSplitMeta(workouts: Workout[]): Record<number, SplitMeta> {
-  const logs = getRecentLogs(500);
-  const lastDateByWorkout = new Map<number, string>();
-  for (const log of logs) {
-    const existing = lastDateByWorkout.get(log.workoutId);
-    if (!existing || log.date > existing) lastDateByWorkout.set(log.workoutId, log.date);
-  }
+  const lastDateByWorkout = getLastSessionDates();
 
   const meta: Record<number, SplitMeta> = {};
   for (const w of workouts) {
@@ -98,16 +95,36 @@ export const SplitSelectScreen: React.FC<SplitSelectScreenProps> = ({
   onSelectWorkout,
   onOpenHistory,
 }) => {
-  const workouts = getWorkouts();
-  const dashboardSummary = getDashboardSummary();
-  const splitMeta = getSplitMeta(workouts);
-  const toFollowWorkoutId = getToFollowWorkoutId(workouts, splitMeta);
   // Tiroir "Ton progrès" déplié : le reste de l'écran est masqué au lecteur d'écran.
   const [isDashboardExpanded, setIsDashboardExpanded] = useState(false);
-  // Incrémenté quand un réglage du tiroir change (objectif de la semaine) : le résumé, calculé
-  // à chaque rendu, est alors recalculé.
-  const [, setDataVersion] = useState(0);
+  // Incrémenté quand un réglage du tiroir change (objectif de la semaine).
+  const [dataVersion, setDataVersion] = useState(0);
   const [isRestBannerDismissed, setIsRestBannerDismissed] = useState(isRestBannerDismissedToday);
+
+  // Android garde l'appli ouverte d'un jour à l'autre : au retour, « Aujourd'hui », « Hier » et le
+  // conseil de repos doivent suivre la date.
+  const [today, setToday] = useState(() => formatLocalDate(new Date()));
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') return;
+      setToday(formatLocalDate(new Date()));
+      setIsRestBannerDismissed(isRestBannerDismissedToday());
+    });
+    return () => sub.remove();
+  }, []);
+
+  // Relit tout l'historique : recalculé seulement quand le jour ou un réglage change, pas à chaque
+  // ouverture du tiroir. (Après une séance ou l'Historique, l'écran est remonté, donc à jour.)
+  const { workouts, dashboardSummary, splitMeta, toFollowWorkoutId } = useMemo(() => {
+    const list = getWorkouts();
+    const meta = getSplitMeta(list);
+    return {
+      workouts: list,
+      dashboardSummary: getDashboardSummary(),
+      splitMeta: meta,
+      toFollowWorkoutId: getToFollowWorkoutId(list, meta),
+    };
+  }, [today, dataVersion]);
   // Marge du haut : la zone sûre du téléphone (barre d'état, encoche) + un peu d'air, sans
   // descendre sous les 52 px d'avant sur un écran classique.
   const insets = useSafeAreaInsets();
@@ -168,7 +185,7 @@ export const SplitSelectScreen: React.FC<SplitSelectScreenProps> = ({
         </View>
 
         {/* Titre de sélection ; le bandeau de repos remplace la phrase d'accroche quand un signal
-            est là (objectif atteint, jours d'affilée, énergie en baisse). Il ne bloque rien. */}
+            est là (objectif atteint, jours d'affilée, forme en baisse). Il ne bloque rien. */}
         <View style={[styles.stepTitleBox, restAdvice && styles.stepTitleBoxWithBanner]}>
           <Text style={styles.stepHeading} accessibilityRole="header">Choisis ton split</Text>
           {restAdvice ? (

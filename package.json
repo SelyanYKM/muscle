@@ -14,7 +14,6 @@
     "expo-file-system": "~57.0.7",
     "expo-font": "~57.0.4",
     "expo-haptics": "~57.0.3",
-    "expo-image-picker": "~57.0.20",
     "expo-keep-awake": "~57.0.2",
     "expo-linear-gradient": "~57.0.2",
     "expo-notifications": "~57.0.19",
@@ -41,8 +40,8 @@
     "android": "expo start --android",
     "ios": "expo start --ios",
     "web": "expo start --web",
-    "test:engine": "node --test src/engine/__tests__/progressionV2.test.mjs src/database/__tests__/exerciseLinks.test.mjs",
-    "test:stats": "node --test src/utils/__tests__/progressStats.test.mjs"
+    "test:engine": "node --test src/engine/__tests__/progressionV2.test.mjs src/database/__tests__/exerciseLinks.test.mjs src/database/__tests__/maintenance.test.mjs src/engine/__tests__/plateCalculator.test.mjs",
+    "test:stats": "node --test src/utils/__tests__/progressStats.test.mjs src/utils/__tests__/sessionDraft.test.mjs"
   },
   "private": true
 }

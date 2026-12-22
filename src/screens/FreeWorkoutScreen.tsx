@@ -5,7 +5,6 @@ import {
   AccessibilityInfo,
   Animated,
   BackHandler,
-  Easing,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -16,16 +15,17 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { BottomSheet } from '../components/BottomSheet';
-import { Dot } from '../components/Dot';
 import { FeelingMark } from '../components/FeelingMark';
 import { Icon } from '../components/Icon';
 import { BuffRequin, preloadBuffRequinAssets } from '../components/BuffRequin';
 import { CollarRail } from '../components/CollarRail';
 import { PlateBreakdown, plateBreakdownA11yLabel } from '../components/PlateBreakdown';
 import { RestNext, RestNextAction, RestTimerOverlay } from '../components/RestTimerOverlay';
+import { SessionTimer } from '../components/SessionTimer';
 import { FEELING_BG, FEELING_INK } from '../constants/feeling';
 import {
   addCustomExercise,
+  clearSessionDraft,
   clearTechniqueLock,
   deleteExercise,
   formatLocalDate,
@@ -33,8 +33,8 @@ import {
   getLastExercisePerformance,
   getLastTrainingDateBefore,
   LastExercisePerformance,
-  saveExerciseProgressionState,
-  saveWorkoutLogs,
+  saveFinishedSession,
+  saveSessionDraft,
   setTechniqueLock,
 } from '../database/db';
 import {
@@ -48,20 +48,24 @@ import {
   ConfiguredExercise,
   EquipmentCategory,
   Feeling,
+  ExerciseProgressionState,
   ProgressionDecision,
   SetResult,
   WorkoutLogEntry,
 } from '../types';
-import { durationA11y, kgA11y, setA11yLabel } from '../utils/a11y';
+import { kgA11y, setA11yLabel } from '../utils/a11y';
 import { preloadBuffRequinSounds } from '../utils/audio';
-import { fmtKg, parseLocalDate } from '../utils/format';
+import { fmtKg, parseDecimal, parseLocalDate } from '../utils/format';
 import { triggerLightHaptic, triggerMediumHaptic, triggerSuccessHaptic, triggerWarningHaptic } from '../utils/haptics';
 import { useRepeatPress } from '../utils/useRepeatPress';
 import { showDialog } from '../utils/dialog';
+import { CompletedExerciseLog, resumedStartTime, SessionDraft } from '../utils/sessionDraft';
 
 interface FreeWorkoutScreenProps {
   workoutId: number;
   workoutName: string;
+  /** Séance interrompue (appli fermée) à reprendre là où elle en était. */
+  resumeDraft?: SessionDraft | null;
   onFinishSession: (summary: {
     workoutId: number;
     workoutName: string;
@@ -76,13 +80,6 @@ interface FreeWorkoutScreenProps {
     sharkAppeared: boolean;
   }) => void;
   onQuitSession: () => void;
-}
-
-interface CompletedExerciseLog {
-  exerciseId: number;
-  exerciseName: string;
-  category: EquipmentCategory;
-  sets: SetResult[];
 }
 
 const CATEGORY_LABEL: Record<EquipmentCategory, string> = {
@@ -121,13 +118,16 @@ type RestPlan =
 export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
   workoutId,
   workoutName,
+  resumeDraft = null,
   onFinishSession,
   onQuitSession,
 }) => {
   useKeepAwake();
 
-  const [startTime] = useState<number>(Date.now());
-  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [startTime] = useState<number>(() => (resumeDraft ? resumedStartTime(resumeDraft, Date.now()) : Date.now()));
+  // Jour où la séance a COMMENCÉ : une séance finie après minuit, ou reprise le lendemain, reste
+  // enregistrée à sa vraie date.
+  const [sessionDate] = useState<string>(() => resumeDraft?.date ?? formatLocalDate(new Date()));
 
   // Catalogue des exercices disponibles
   const [catalogExercises, setCatalogExercises] = useState<ConfiguredExercise[]>([]);
@@ -138,11 +138,11 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
 
   // Dernière séance (tous exercices confondus) avant aujourd'hui : adoucit la réduction de
   // reprise d'un exercice délaissé si l'entraînement, lui, a continué.
-  const [previousWorkoutDate] = useState<string | null>(() => getLastTrainingDateBefore(formatLocalDate(new Date())));
+  const [previousWorkoutDate] = useState<string | null>(() => getLastTrainingDateBefore(sessionDate));
 
   // Charge/objectif à proposer AVANT la séance (réduction de reprise comprise) : toujours passer
   // par le moteur plutôt que lire currentWeight/currentTargetReps du catalogue directement.
-  const prescribedFor = (ex: ConfiguredExercise) => prescriptionFor(ex, new Date(), previousWorkoutDate);
+  const prescribedFor = (ex: ConfiguredExercise) => prescriptionFor(ex, parseLocalDate(sessionDate), previousWorkoutDate);
 
   // État de la série en cours
   const [currentWeight, setCurrentWeight] = useState<number>(40);
@@ -150,7 +150,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
 
   // Case "facile" (2+ reps en réserve), affichée uniquement sur la dernière série d'un
   // exercice : par exercice, pour survivre à un "Changer d'exercice" en cours de séance.
-  const [easyByExerciseId, setEasyByExerciseId] = useState<Record<number, boolean>>({});
+  const [easyByExerciseId, setEasyByExerciseId] = useState<Record<number, boolean>>(resumeDraft?.easyByExerciseId ?? {});
 
   // Collier de technique : sorti (visible) pendant CETTE visite de l'exercice, même pas encore
   // posé. Se range (repasse à false) dès qu'on change d'exercice — règle de visibilité du
@@ -169,7 +169,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
   const [restDuration, setRestDuration] = useState<number>(90);
 
   // Logs déjà effectués dans la séance
-  const [completedExercises, setCompletedExercises] = useState<CompletedExerciseLog[]>([]);
+  const [completedExercises, setCompletedExercises] = useState<CompletedExerciseLog[]>(resumeDraft?.completedExercises ?? []);
 
   // Feuilles basses
   const [isPickerSheetOpen, setIsPickerSheetOpen] = useState<boolean>(false);
@@ -234,7 +234,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
   // chrono de séance. `sharkAppeared` reste vrai pour le reste de la séance une fois déclenché
   // (mémorisé dans le bilan), `isSharkActive` ne pilote que la séquence 1,8 s en cours.
   // `buffEndsAt` pilote la rémanence cosmétique (aura + badge) pendant les 120 s qui suivent.
-  const [sharkAppeared, setSharkAppeared] = useState<boolean>(false);
+  const [sharkAppeared, setSharkAppeared] = useState<boolean>(resumeDraft?.sharkAppeared ?? false);
   const [isSharkActive, setIsSharkActive] = useState<boolean>(false);
   const [buffEndsAt, setBuffEndsAt] = useState<number | null>(null);
   const sharkTapsRef = useRef<number[]>([]);
@@ -264,34 +264,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
     };
   }, []);
 
-  const buffSecondsLeft = buffEndsAt ? Math.max(0, Math.ceil((buffEndsAt - Date.now()) / 1000)) : 0;
-  // Le badge/aura n'apparaît qu'une fois la séquence 1,8 s terminée (phase "Rémanence" du
-  // design handoff), pas dès le déclenchement : gated par !isSharkActive.
-  const isBuffRemanent = buffSecondsLeft > 0 && !isSharkActive;
-
-  // Aura pulsée derrière le chrono pendant les 120 s de rémanence du buff requin.
-  const buffAuraOpacity = useRef(new Animated.Value(0.35)).current;
-  useEffect(() => {
-    if (!buffEndsAt) return;
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(buffAuraOpacity, { toValue: 0.85, duration: 600, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
-        Animated.timing(buffAuraOpacity, { toValue: 0.35, duration: 600, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
-      ])
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [buffEndsAt]);
-
   const split = THEME.splits[workoutId];
-
-  // Chronomètre global de séance
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setElapsedSeconds(Math.floor((Date.now() - startTime) / 1000));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [startTime]);
 
   // Chargement du catalogue, et de la dernière performance connue pour chacun de ses exercices
   // (repère affiché pendant la séance, en plus du poids déjà conseillé par la progression).
@@ -299,16 +272,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
     const list = getAllCatalogExercises(workoutId);
     setCatalogExercises(list);
     if (list.length > 0 && !currentExercise) {
-      const firstEx = list[0];
-      setCurrentExercise(firstEx);
-      if (firstEx.techniqueLock) {
-        setCurrentWeight(firstEx.techniqueLock.weight);
-        setCurrentReps(firstEx.techniqueLock.reps);
-      } else {
-        const first = prescribedFor(firstEx);
-        setCurrentWeight(first.weight);
-        setCurrentReps(first.targetReps);
-      }
+      applyExercise(list.find((e) => e.id === resumeDraft?.currentExerciseId) ?? list[0]);
     }
 
     const perfMap: Record<number, LastExercisePerformance | null> = {};
@@ -318,6 +282,26 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
     setLastPerfByExerciseId(perfMap);
   }, [workoutId]);
 
+  // Brouillon réécrit à chaque série validée ou annulée (et à chaque changement d'exercice) : si
+  // Android ferme l'appli en pleine séance, l'accueil propose de la reprendre (voir App.tsx).
+  useEffect(() => {
+    if (completedExercises.length === 0) {
+      clearSessionDraft();
+      return;
+    }
+    saveSessionDraft({
+      workoutId,
+      workoutName,
+      date: sessionDate,
+      startTime,
+      savedAt: Date.now(),
+      completedExercises,
+      easyByExerciseId,
+      currentExerciseId: currentExercise?.id ?? null,
+      sharkAppeared,
+    });
+  }, [completedExercises, easyByExerciseId, currentExercise?.id, sharkAppeared]);
+
   useEffect(() => {
     return () => {
       if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
@@ -325,12 +309,6 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
       if (supersetToastTimeoutRef.current) clearTimeout(supersetToastTimeoutRef.current);
     };
   }, []);
-
-  const formatElapsedTime = (totalSecs: number) => {
-    const mins = Math.floor(totalSecs / 60);
-    const secs = totalSecs % 60;
-    return `${mins < 10 ? '0' : ''}${mins}:${secs < 10 ? '0' : ''}${secs}`;
-  };
 
   const formatLastPerfDate = (dateStr: string) => {
     try {
@@ -445,19 +423,18 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
           style: 'destructive',
           onPress: () => {
             deleteExercise(ex.id);
-            setCatalogExercises((prev) => {
-              const updated = prev.filter((c) => c.id !== ex.id);
-              if (currentExercise?.id === ex.id) {
-                const next = updated[0] || null;
-                const nextPrescription = next ? prescribedFor(next) : null;
-                setCurrentExercise(next);
+            const updated = catalogExercises.filter((c) => c.id !== ex.id);
+            setCatalogExercises(updated);
+            setSuperset((prev) => (prev && (prev.exerciseA.id === ex.id || prev.exerciseB.id === ex.id) ? null : prev));
+            if (currentExercise?.id === ex.id) {
+              if (updated.length > 0) {
+                applyExercise(updated[0]);
+              } else {
+                setCurrentExercise(null);
                 setCollarRevealed(false);
                 pressRingProgress.setValue(0);
-                setCurrentWeight(nextPrescription?.weight || 40);
-                setCurrentReps(nextPrescription?.targetReps || 8);
               }
-              return updated;
-            });
+            }
           },
         },
       ]
@@ -469,7 +446,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
       return;
     }
     triggerMediumHaptic();
-    const weightNum = parseFloat(newExWeight) || 40;
+    const weightNum = parseDecimal(newExWeight) ?? 40;
     const created = addCustomExercise(
       workoutId,
       newExName.trim(),
@@ -537,16 +514,21 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
   const handleToggleTechniqueLock = (posed: boolean) => {
     if (!currentExercise) return;
     const exerciseId = currentExercise.id;
+    // Trois copies de l'exercice à garder d'accord : celle affichée, celle du catalogue, et celle
+    // du super set (oubliée, le collier disparaissait au tour suivant).
+    const applyLock = (lock: ConfiguredExercise['techniqueLock']) => {
+      const patch = (e: ConfiguredExercise) => (e.id === exerciseId ? { ...e, techniqueLock: lock } : e);
+      setCurrentExercise((prev) => (prev ? patch(prev) : prev));
+      setCatalogExercises((prev) => prev.map(patch));
+      setSuperset((prev) => (prev ? { exerciseA: patch(prev.exerciseA), exerciseB: patch(prev.exerciseB) } : prev));
+    };
     if (posed) {
       const since = formatLocalDate(new Date());
       setTechniqueLock(exerciseId, currentWeight, currentReps, since);
-      const lock = { weight: currentWeight, reps: currentReps, since };
-      setCurrentExercise((prev) => (prev && prev.id === exerciseId ? { ...prev, techniqueLock: lock } : prev));
-      setCatalogExercises((prev) => prev.map((e) => (e.id === exerciseId ? { ...e, techniqueLock: lock } : e)));
+      applyLock({ weight: currentWeight, reps: currentReps, since });
     } else {
       clearTechniqueLock(exerciseId);
-      setCurrentExercise((prev) => (prev && prev.id === exerciseId ? { ...prev, techniqueLock: null } : prev));
-      setCatalogExercises((prev) => prev.map((e) => (e.id === exerciseId ? { ...e, techniqueLock: null } : e)));
+      applyLock(null);
       showCollarToast('Collier retiré · la progression reprend');
     }
   };
@@ -711,11 +693,9 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
       return;
     }
 
-    triggerSuccessHaptic();
-    const durationMinutes = Math.max(1, Math.round(elapsedSeconds / 60));
-    const today = new Date();
-    const todayStr = formatLocalDate(today);
+    const durationMinutes = Math.max(1, Math.round((Date.now() - startTime) / 60000));
 
+    const progression: { exerciseId: number; state: ExerciseProgressionState }[] = [];
     const logsToSave: WorkoutLogEntry[] = [];
     const exerciseSummaries: {
       exerciseName: string;
@@ -732,7 +712,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
           workoutId,
           exerciseId: exLog.exerciseId,
           exerciseName: exLog.exerciseName,
-          date: todayStr,
+          date: sessionDate,
           setNumber: s.setNumber,
           weight: s.weight,
           repsTarget: s.targetReps,
@@ -761,11 +741,11 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
           // Dernière séance connue avant celle-ci (chargée à l'ouverture de l'écran).
           previousSets: lastPerfByExerciseId[exLog.exerciseId]?.sets.map((s) => ({ weight: s.weight, reps: s.repsDone, technique: s.technique })),
         },
-        today,
+        parseLocalDate(sessionDate),
         previousWorkoutDate
       );
 
-      saveExerciseProgressionState(exLog.exerciseId, decision.newState);
+      progression.push({ exerciseId: exLog.exerciseId, state: decision.newState });
 
       exerciseSummaries.push({
         exerciseName: exLog.exerciseName,
@@ -774,17 +754,31 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
       });
     }
 
-    saveWorkoutLogs(logsToSave);
+    // Rien n'est écrit en cas d'échec, et le bilan ne s'affiche pas : la séance reste à l'écran.
+    if (!saveFinishedSession(logsToSave, progression)) {
+      triggerWarningHaptic();
+      showDialog(
+        'Séance non enregistrée',
+        "L'enregistrement a échoué. Tes séries sont toujours là : réessaie avec « Terminer la séance ». Si ça recommence, libère un peu d'espace sur ton téléphone."
+      );
+      return;
+    }
+    triggerSuccessHaptic();
 
     onFinishSession({
       workoutId,
       workoutName,
-      date: todayStr,
+      date: sessionDate,
       durationMinutes,
       totalVolume,
       exerciseSummaries,
       sharkAppeared,
     });
+  };
+
+  const handleQuit = () => {
+    clearSessionDraft();
+    onQuitSession();
   };
 
   const currentSetNum = getCurrentSetNumber();
@@ -1032,26 +1026,13 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
           </View>
 
           <View style={styles.headerRightBox}>
-            <View>
-              {isBuffRemanent && <Animated.View style={[styles.buffAura, { opacity: buffAuraOpacity }]} />}
-              <TouchableOpacity
-                style={styles.timerBox}
-                onPress={handleTimerTap}
-                activeOpacity={1}
-                accessibilityRole="timer"
-                accessibilityLabel={`Durée de la séance : ${durationA11y(elapsedSeconds)}${
-                  isBuffRemanent ? `. Buff requin actif encore ${durationA11y(buffSecondsLeft)}` : ''
-                }`}
-              >
-                <Dot color={techniqueActive ? tech.chronoPoint : THEME.colors.accent} size={7} />
-                <Text style={styles.timerText}>{formatElapsedTime(elapsedSeconds)}</Text>
-                {isBuffRemanent && (
-                  <View style={styles.buffBadge}>
-                    <Text style={styles.buffBadgeText}>🦈 BUFF · {formatElapsedTime(buffSecondsLeft)}</Text>
-                  </View>
-                )}
-              </TouchableOpacity>
-            </View>
+            <SessionTimer
+              startTime={startTime}
+              techniqueActive={techniqueActive}
+              buffEndsAt={buffEndsAt}
+              isSharkActive={isSharkActive}
+              onPress={handleTimerTap}
+            />
             <TouchableOpacity
               style={styles.quitBtn}
               onPress={() => setIsQuitSheetOpen(true)}
@@ -1572,7 +1553,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
         <TouchableOpacity style={styles.primaryBtn} onPress={() => setIsQuitSheetOpen(false)} activeOpacity={0.85} accessibilityRole="button">
           <Text style={styles.primaryBtnText}>Continuer</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.destructiveBtn} onPress={onQuitSession} activeOpacity={0.85} accessibilityRole="button">
+        <TouchableOpacity style={styles.destructiveBtn} onPress={handleQuit} activeOpacity={0.85} accessibilityRole="button">
           <Text style={styles.destructiveBtnText}>Quitter</Text>
         </TouchableOpacity>
       </BottomSheet>
@@ -1670,7 +1651,7 @@ export const FreeWorkoutScreen: React.FC<FreeWorkoutScreenProps> = ({
         <Text style={styles.inputMiniLabel}>CHARGE INITIALE (KG)</Text>
         <TextInput
           style={styles.modalTextInput}
-          keyboardType="numeric"
+          keyboardType="decimal-pad"
           value={newExWeight}
           onChangeText={setNewExWeight}
           placeholder="40"
@@ -1747,46 +1728,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-  },
-  timerBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    height: 40,
-    backgroundColor: 'rgba(255, 255, 255, 0.8)',
-    paddingHorizontal: 12,
-    borderRadius: THEME.radius.pill,
-  },
-  buffAura: {
-    position: 'absolute',
-    top: -6,
-    left: -6,
-    right: -6,
-    bottom: -6,
-    borderRadius: THEME.radius.pill,
-    backgroundColor: '#FDC500',
-  },
-  buffBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: '#FDC500',
-    borderRadius: THEME.radius.pill,
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    marginLeft: 2,
-  },
-  buffBadgeText: {
-    fontFamily: THEME.fonts.sansHeavy,
-    fontSize: 11,
-    color: '#00296B',
-  },
-  timerText: {
-    fontFamily: THEME.fonts.sansHeavy,
-    color: THEME.colors.textPrimary,
-    fontSize: 14,
-    letterSpacing: 0.3,
-    fontVariant: ['tabular-nums'],
   },
   quitBtn: {
     width: 40,

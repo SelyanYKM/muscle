@@ -15,7 +15,15 @@ import {
   planRelink,
   resolveExerciseLink,
 } from './exerciseLinks';
-import { BodyWeightEntry, ConfiguredExercise, EquipmentCategory, Exercise, ExerciseProgressionState, ProgressionMode, Workout, WorkoutLogEntry } from '../types';
+import { ConfiguredExercise, EquipmentCategory, Exercise, ExerciseProgressionState, ProgressionMode, Workout, WorkoutLogEntry } from '../types';
+import {
+  CUSTOM_EXERCISE_ID_FLOOR,
+  FEEDBACK_WITH_SESSION,
+  moveSessionFeedback,
+  reattachOrphanFeedback,
+  replaceLegCurlWithRdl,
+  replaceTableRows,
+} from './maintenance';
 import { SEED_EXERCISES, SEED_WORKOUTS } from './seed';
 import {
   addDays,
@@ -38,15 +46,15 @@ import {
   Trend,
   volumeTrendPercent,
 } from '../utils/progressStats';
+import { parseSessionDraft, SessionDraft } from '../utils/sessionDraft';
 
 let db: SQLite.SQLiteDatabase | null = null;
 
 let memoryLogs: WorkoutLogEntry[] = [];
 let memoryExercises: ConfiguredExercise[] = [];
-let memoryBodyWeightLogs: BodyWeightEntry[] = [];
 
-// Plancher d'id pour les exercices créés depuis l'appli (addCustomExercise) : les isole dans
-// une plage totalement disjointe de SEED_EXERCISES (qui plafonne autour de 20 aujourd'hui, et
+// CUSTOM_EXERCISE_ID_FLOOR (défini dans maintenance.ts) : plancher d'id pour les exercices créés
+// depuis l'appli (addCustomExercise), qui les isole dans une plage totalement disjointe de SEED_EXERCISES (qui plafonne autour de 20 aujourd'hui, et
 // a vocation à grandir). Avant ce plancher, un exercice personnalisé prenait le prochain id
 // auto-incrémenté du catalogue (ex: 15, 16...) ; si une mise à jour ultérieure ajoutait un
 // nouvel exercice de SEED_EXERCISES avec CE MÊME id (seul critère : "le prochain numéro libre"
@@ -55,7 +63,8 @@ let memoryBodyWeightLogs: BodyWeightEntry[] = [];
 // catégorie/ordre — tout en conservant son état de progression (poids, historique de réussite)
 // hérité de l'ancien exercice personnalisé, donnant une suggestion de charge totalement hors
 // sujet pour le nouvel exercice. Voir aussi la réparation ciblée plus bas (id_collision_repair_v1).
-const CUSTOM_EXERCISE_ID_FLOOR = 10000;
+
+const RDL_MIGRATION_KEY = 'add_rdl_remove_legcurl_v1';
 
 // Valeurs par défaut par catégorie d'équipement — une seule source de vérité au lieu d'un
 // if/else répété à chaque endroit qui en a besoin (repos, poids de base d'un exercice créé).
@@ -115,8 +124,9 @@ function exerciseToConfigured(ex: Exercise): ConfiguredExercise {
 }
 
 // Fait tourner `fn` une seule fois, jamais plus : lit un drapeau dans app_metadata, et si
-// absent exécute `fn` (en avalant toute erreur, pour ne jamais bloquer le démarrage) puis pose
-// le drapeau. Factorise ce qui était recopié à chaque migration ponctuelle (synchro du
+// absent exécute `fn` et pose le drapeau dans une même transaction. Une erreur est avalée (pour ne
+// jamais bloquer le démarrage) : rien n'est alors modifié, et la migration est retentée au
+// prochain lancement. `fn` ne doit donc pas ouvrir sa propre transaction. Factorise ce qui était recopié à chaque migration ponctuelle (synchro du
 // catalogue mise à part, de forme trop différente pour s'y prêter).
 function runOnceMigration(
   database: SQLite.SQLiteDatabase,
@@ -128,11 +138,13 @@ function runOnceMigration(
   if (done) return;
 
   try {
-    fn(database);
+    database.withTransactionSync(() => {
+      fn(database);
+      database.runSync('INSERT OR REPLACE INTO app_metadata (key, value) VALUES (?, ?);', [key, '1']);
+    });
   } catch (error) {
     console.error(`Erreur ${errorLabel}:`, error);
   }
-  database.runSync('INSERT OR REPLACE INTO app_metadata (key, value) VALUES (?, ?);', [key, '1']);
 }
 
 export async function initDatabase(): Promise<void> {
@@ -233,6 +245,13 @@ export async function initDatabase(): Promise<void> {
       ['technique', 'technique INTEGER DEFAULT 0'],
     ]);
 
+    // Recherches par séance et par exercice (accueil, historique, dernière performance) sans
+    // relire toute la table à chaque fois.
+    db.execSync(`
+      CREATE INDEX IF NOT EXISTS idx_workout_logs_session ON workout_logs (date, workout_id);
+      CREATE INDEX IF NOT EXISTS idx_workout_logs_exercise ON workout_logs (exercise_id, date);
+    `);
+
     db.execSync(`
       CREATE TABLE IF NOT EXISTS app_metadata (
         key TEXT PRIMARY KEY,
@@ -265,9 +284,9 @@ export async function initDatabase(): Promise<void> {
       ['meals_feeling', 'meals_feeling INTEGER'],
     ]);
 
-    // Suivi du poids de corps : une entrée par jour, photo optionnelle (chemin local persistant,
-    // copié depuis la galerie/l'appareil photo au moment de l'ajout — jamais l'URI temporaire
-    // renvoyée par le sélecteur).
+    // Ancien suivi du poids de corps, retiré de l'appli : la table reste (et reste sauvegardée)
+    // pour ne pas détruire les pesées déjà saisies.
+    // Une entrée par jour, photo optionnelle (chemin local).
     db.execSync(`
       CREATE TABLE IF NOT EXISTS body_weight_logs (
         date TEXT PRIMARY KEY,
@@ -646,42 +665,12 @@ export async function initDatabase(): Promise<void> {
     // et son état de progression disparaissent de la liste active — même principe que
     // cleanup_unused_exercises_v1 plus haut.
     //
-    // Le soulevé de terre roumain lui-même peut déjà exister (créé manuellement en direct avant
-    // que cette migration n'existe) : recherché par nom plutôt que par id pour ne jamais écraser
-    // une charge/progression déjà acquise en vrai — seuls sa position et son groupe musculaire
-    // sont alors resynchronisés. S'il n'existe pas encore, il est créé avec les réglages du
-    // squat (même catégorie, même barre de 20 kg, même repos) et une charge de départ propre.
-    runOnceMigration(db, 'add_rdl_remove_legcurl_v1', 'remplace le leg curl par le soulevé de terre roumain', (database) => {
-      database.runSync('DELETE FROM exercise_progression_state WHERE exercise_id = ?;', [12]);
-      database.runSync('DELETE FROM exercises WHERE id = ?;', [12]);
+    // Corps de la migration dans maintenance.ts : elle est aussi rejouée après la restauration
+    // d'une sauvegarde faite avant elle (voir restoreFullBackup).
+    runOnceMigration(db, RDL_MIGRATION_KEY, 'remplace le leg curl par le soulevé de terre roumain', replaceLegCurlWithRdl);
 
-      // Squat passe en position 2 (juste après l'extension des jambes) pour laisser la 3 au
-      // soulevé de terre roumain, juste après lui.
-      database.runSync('UPDATE exercises SET order_index = 2 WHERE id = ?;', [14]);
-
-      const existing = database.getFirstSync<{ id: number }>(
-        'SELECT id FROM exercises WHERE workout_id = 3 AND name = ?;',
-        ['Soulevé de terre roumain']
-      );
-      if (existing) {
-        database.runSync(
-          'UPDATE exercises SET order_index = 3, muscle_group = COALESCE(muscle_group, ?) WHERE id = ?;',
-          ['ISCHIOS', existing.id]
-        );
-      } else {
-        database.runSync(
-          `INSERT INTO exercises
-          (id, workout_id, name, category, min_increment, base_weight, order_index, default_target_reps, default_starting_weight, default_sets_count,
-           mode, reps_min, reps_max, min_weight_kg, rest_seconds, muscle_group)
-          VALUES (19, 3, 'Soulevé de terre roumain', 'FREE_WEIGHT', 2.5, 20, 3, 8, 85, 3, 'CHARGE', 8, 8, 20, 150, 'ISCHIOS');`
-        );
-        database.runSync(
-          `INSERT OR IGNORE INTO exercise_progression_state
-           (exercise_id, planned_weights, consecutive_failures, current_weight, current_target_reps, sessions_without_success, is_calibrating)
-           VALUES (19, '[85]', 0, 85, 8, 0, 1);`
-        );
-      }
-    });
+    // Changer le programme d'une séance passée laissait son ressenti sous l'ancien programme.
+    runOnceMigration(db, 'reattach_orphan_feedback_v1', 'rattachement des ressentis', reattachOrphanFeedback);
   } catch (error) {
     console.warn('Erreur initialisation SQLite, utilisation du mode mémoire de secours:', error);
     initMemoryFallback();
@@ -691,15 +680,13 @@ export async function initDatabase(): Promise<void> {
 /**
  * Relie chaque ligne de workout_logs à l'exercice du catalogue qui porte son nom (voir
  * exerciseLinks.ts). Ne touche jamais aux dates, charges ni répétitions. Renvoie le nombre de
- * lignes corrigées.
+ * lignes corrigées. À appeler dans une transaction.
  */
 function relinkWorkoutLogs(database: SQLite.SQLiteDatabase): number {
   const catalog = database.getAllSync<CatalogEntry>(LINK_SQL.catalog);
   const changes = planRelink(database.getAllSync<LinkedLogRow>(LINK_SQL.allLogLinks), catalog);
   if (changes.length === 0) return 0;
-  database.withTransactionSync(() => {
-    for (const c of changes) database.runSync(LINK_SQL.relinkLog, [c.exerciseId, c.exerciseName, c.id]);
-  });
+  for (const c of changes) database.runSync(LINK_SQL.relinkLog, [c.exerciseId, c.exerciseName, c.id]);
   return changes.length;
 }
 
@@ -725,7 +712,7 @@ function recomputeProgression(
     const rows = database.getAllSync<HistoryLogRow>(LINK_SQL.exerciseHistory, [ex.id, ex.name]);
     if (rows.length === 0 && !resetWhenEmpty) continue;
     const state = replayHistory(progressionSettingsOf(ex), progressionStateOf(ex), groupSessionsByDate(rows), trainingDates);
-    saveExerciseProgressionState(ex.id, state);
+    writeProgressionState(database, ex.id, state);
   }
 }
 
@@ -1028,39 +1015,73 @@ export function deleteExercise(exerciseId: number): void {
   }
 }
 
-export function saveWorkoutLogs(logs: WorkoutLogEntry[]): void {
-  if (!logs || logs.length === 0) return;
+/** Écrit une série, sans rattraper les erreurs : pour annuler toute la transaction en cas d'échec. */
+function insertLog(database: SQLite.SQLiteDatabase, log: WorkoutLogEntry): void {
+  database.runSync(
+    `INSERT INTO workout_logs
+     (workout_id, exercise_id, exercise_name, date, set_number, weight, reps_target, reps_done, feeling, mode, marked_easy, technique)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+    [
+      log.workoutId,
+      log.exerciseId,
+      log.exerciseName,
+      log.date,
+      log.setNumber,
+      log.weight,
+      log.repsTarget,
+      log.repsDone,
+      log.feeling,
+      log.mode || null,
+      log.markedEasy ? 1 : 0,
+      log.technique ? 1 : 0,
+    ]
+  );
+}
 
-  if (!db || Platform.OS === 'web') {
+/**
+ * Enregistre une séance terminée d'un seul bloc : les séries, la progression de chaque exercice,
+ * et l'effacement du brouillon. Tout ou rien : renvoie false si l'écriture a échoué, et dans ce
+ * cas rien n'a changé en base (le brouillon est toujours là).
+ */
+export function saveFinishedSession(
+  logs: WorkoutLogEntry[],
+  progression: { exerciseId: number; state: ExerciseProgressionState }[]
+): boolean {
+  if (Platform.OS === 'web') {
     memoryLogs.push(...logs);
-    return;
+    for (const p of progression) saveExerciseProgressionState(p.exerciseId, p.state);
+    clearSessionDraft();
+    return true;
   }
+  if (!db) return false; // base inaccessible : ne pas faire croire que la séance est gardée
 
+  const database = db;
   try {
-    for (const log of logs) {
-      db.runSync(
-        `INSERT INTO workout_logs
-        (workout_id, exercise_id, exercise_name, date, set_number, weight, reps_target, reps_done, feeling, mode, marked_easy, technique)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-        [
-          log.workoutId,
-          log.exerciseId,
-          log.exerciseName,
-          log.date,
-          log.setNumber,
-          log.weight,
-          log.repsTarget,
-          log.repsDone,
-          log.feeling,
-          log.mode || null,
-          log.markedEasy ? 1 : 0,
-          log.technique ? 1 : 0,
-        ]
-      );
-    }
+    database.withTransactionSync(() => {
+      for (const log of logs) insertLog(database, log);
+      for (const p of progression) writeProgressionState(database, p.exerciseId, p.state);
+      database.runSync('DELETE FROM app_metadata WHERE key = ?;', [SESSION_DRAFT_KEY]);
+    });
+    return true;
   } catch (error) {
-    console.error('Erreur saveWorkoutLogs:', error);
+    console.error('Erreur saveFinishedSession:', error);
+    return false;
   }
+}
+
+const SESSION_DRAFT_KEY = 'live_session_draft';
+
+/** Séance commencée mais jamais terminée ni quittée (appli fermée par Android), ou null. */
+export function getSessionDraft(): SessionDraft | null {
+  return parseSessionDraft(getAppMetadata(SESSION_DRAFT_KEY));
+}
+
+export function saveSessionDraft(draft: SessionDraft): void {
+  setAppMetadata(SESSION_DRAFT_KEY, JSON.stringify(draft));
+}
+
+export function clearSessionDraft(): void {
+  setAppMetadata(SESSION_DRAFT_KEY, '');
 }
 
 /**
@@ -1129,7 +1150,8 @@ export function getAllSessionFeedback(): SessionFeedbackRow[] {
         stretched: number;
         shark_appeared: number | null;
       }>(
-        'SELECT date, workout_id, physical_feeling, mental_feeling, sleep_feeling, meals_feeling, stretched, shark_appeared FROM session_feedback;'
+        'SELECT date, workout_id, physical_feeling, mental_feeling, sleep_feeling, meals_feeling, stretched, shark_appeared FROM session_feedback f WHERE ' +
+          `${FEEDBACK_WITH_SESSION};`
       )
       .map((r) => ({
         date: r.date,
@@ -1144,65 +1166,6 @@ export function getAllSessionFeedback(): SessionFeedbackRow[] {
   } catch (error) {
     console.error('Erreur getAllSessionFeedback:', error);
     return [];
-  }
-}
-
-/**
- * Enregistre une pesée (une par jour, photo optionnelle) — écrase l'entrée du jour si elle
- * existe déjà (correction d'une pesée déjà saisie).
- */
-export function saveBodyWeightEntry(date: string, weight: number, photoUri: string | null): void {
-  if (!db || Platform.OS === 'web') {
-    memoryBodyWeightLogs = memoryBodyWeightLogs.filter((e) => e.date !== date);
-    memoryBodyWeightLogs.push({ date, weight, photoUri });
-    return;
-  }
-
-  try {
-    db.runSync(
-      `INSERT INTO body_weight_logs (date, weight, photo_uri)
-       VALUES (?, ?, ?)
-       ON CONFLICT(date) DO UPDATE SET weight = excluded.weight, photo_uri = excluded.photo_uri;`,
-      [date, weight, photoUri]
-    );
-  } catch (error) {
-    console.error('Erreur saveBodyWeightEntry:', error);
-  }
-}
-
-/** Pesées les plus récentes, triées du plus ancien au plus récent (ordre naturel pour un graphique). */
-export function getBodyWeightLogs(limit: number = 60): BodyWeightEntry[] {
-  if (!db || Platform.OS === 'web') {
-    return [...memoryBodyWeightLogs].sort((a, b) => (a.date < b.date ? -1 : 1)).slice(-limit);
-  }
-
-  try {
-    // Sous-requête : les `limit` pesées les plus RÉCENTES, puis ré-ordonnées chronologiquement
-    // (sinon LIMIT appliqué directement sur un ORDER BY ASC renverrait les plus anciennes).
-    return db
-      .getAllSync<{ date: string; weight: number; photo_uri: string | null }>(
-        `SELECT * FROM (
-           SELECT date, weight, photo_uri FROM body_weight_logs ORDER BY date DESC LIMIT ?
-         ) ORDER BY date ASC;`,
-        [limit]
-      )
-      .map((r) => ({ date: r.date, weight: r.weight, photoUri: r.photo_uri }));
-  } catch (error) {
-    console.error('Erreur getBodyWeightLogs:', error);
-    return [];
-  }
-}
-
-export function deleteBodyWeightEntry(date: string): void {
-  if (!db || Platform.OS === 'web') {
-    memoryBodyWeightLogs = memoryBodyWeightLogs.filter((e) => e.date !== date);
-    return;
-  }
-
-  try {
-    db.runSync('DELETE FROM body_weight_logs WHERE date = ?;', [date]);
-  } catch (error) {
-    console.error('Erreur deleteBodyWeightEntry:', error);
   }
 }
 
@@ -1227,35 +1190,40 @@ export function saveExerciseProgressionState(exerciseId: number, state: Exercise
   }
 
   try {
-    db.runSync(
-      `INSERT INTO exercise_progression_state
-       (exercise_id, planned_weights, consecutive_failures, current_weight, current_target_reps,
-        sessions_without_success, last_session_date, last_decision_reason, is_calibrating)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(exercise_id) DO UPDATE SET
-         planned_weights = excluded.planned_weights,
-         consecutive_failures = excluded.consecutive_failures,
-         current_weight = excluded.current_weight,
-         current_target_reps = excluded.current_target_reps,
-         sessions_without_success = excluded.sessions_without_success,
-         last_session_date = excluded.last_session_date,
-         last_decision_reason = excluded.last_decision_reason,
-         is_calibrating = excluded.is_calibrating;`,
-      [
-        exerciseId,
-        JSON.stringify([state.currentWeight]),
-        state.consecutiveFailures,
-        state.currentWeight,
-        state.currentTargetReps,
-        state.sessionsWithoutSuccess,
-        state.lastSessionDate,
-        state.lastDecisionReason,
-        state.isCalibrating ? 1 : 0,
-      ]
-    );
+    writeProgressionState(db, exerciseId, state);
   } catch (error) {
     console.error('Erreur saveExerciseProgressionState:', error);
   }
+}
+
+/** Écriture seule, sans rattraper les erreurs : pour annuler toute la transaction en cas d'échec. */
+function writeProgressionState(database: SQLite.SQLiteDatabase, exerciseId: number, state: ExerciseProgressionState): void {
+  database.runSync(
+    `INSERT INTO exercise_progression_state
+     (exercise_id, planned_weights, consecutive_failures, current_weight, current_target_reps,
+      sessions_without_success, last_session_date, last_decision_reason, is_calibrating)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(exercise_id) DO UPDATE SET
+       planned_weights = excluded.planned_weights,
+       consecutive_failures = excluded.consecutive_failures,
+       current_weight = excluded.current_weight,
+       current_target_reps = excluded.current_target_reps,
+       sessions_without_success = excluded.sessions_without_success,
+       last_session_date = excluded.last_session_date,
+       last_decision_reason = excluded.last_decision_reason,
+       is_calibrating = excluded.is_calibrating;`,
+    [
+      exerciseId,
+      JSON.stringify([state.currentWeight]),
+      state.consecutiveFailures,
+      state.currentWeight,
+      state.currentTargetReps,
+      state.sessionsWithoutSuccess,
+      state.lastSessionDate,
+      state.lastDecisionReason,
+      state.isCalibrating ? 1 : 0,
+    ]
+  );
 }
 
 /**
@@ -1302,50 +1270,21 @@ export function clearTechniqueLock(exerciseId: number): void {
   }
 }
 
-export function getRecentLogs(limit: number = 200): WorkoutLogEntry[] {
+/** Date de la dernière séance de chaque programme (absent : jamais fait). */
+export function getLastSessionDates(): Map<number, string> {
+  const out = new Map<number, string>();
   if (!db || Platform.OS === 'web') {
-    return [...memoryLogs].reverse().slice(0, limit);
+    for (const l of memoryLogs) if (l.date > (out.get(l.workoutId) ?? '')) out.set(l.workoutId, l.date);
+    return out;
   }
 
   try {
-    const rows = db.getAllSync<{
-      id: number;
-      workout_id: number;
-      exercise_id: number;
-      exercise_name: string;
-      date: string;
-      set_number: number;
-      weight: number;
-      reps_target: number;
-      reps_done: number;
-      feeling: 'EASY' | 'MEDIUM' | 'HARD';
-      mode: 'GUIDED' | 'FREE' | null;
-      marked_easy: number | null;
-      technique: number | null;
-    }>(
-      `SELECT * FROM workout_logs ORDER BY id DESC LIMIT ?;`,
-      [limit]
-    );
-
-    return rows.map((r) => ({
-      id: r.id,
-      workoutId: r.workout_id,
-      exerciseId: r.exercise_id,
-      exerciseName: r.exercise_name,
-      date: r.date,
-      setNumber: r.set_number,
-      weight: r.weight,
-      repsTarget: r.reps_target,
-      repsDone: r.reps_done,
-      feeling: r.feeling,
-      mode: r.mode,
-      markedEasy: !!r.marked_easy,
-      technique: !!r.technique,
-    }));
+    const rows = db.getAllSync<{ workout_id: number; d: string }>('SELECT workout_id, MAX(date) AS d FROM workout_logs GROUP BY workout_id;');
+    for (const r of rows) out.set(r.workout_id, r.d);
   } catch (error) {
-    console.error('Erreur getRecentLogs:', error);
-    return [];
+    console.error('Erreur getLastSessionDates:', error);
   }
+  return out;
 }
 
 type WorkoutLogRow = {
@@ -1384,9 +1323,8 @@ function mapWorkoutLogRow(r: WorkoutLogRow): WorkoutLogEntry {
 
 /**
  * Toutes les séries des `sessionLimit` séances les plus récentes (une séance = une date + un
- * programme), du plus récent au plus ancien. Contrairement à getRecentLogs(limit), qui coupe
- * au nombre de séries, aucune séance n'est jamais tronquée : l'Historique s'en sert pour
- * charger page par page ("Voir plus").
+ * programme), du plus récent au plus ancien. Aucune séance n'est jamais
+ * tronquée : l'Historique s'en sert pour charger page par page ("Voir plus").
  */
 export function getLogsForRecentSessions(sessionLimit: number): WorkoutLogEntry[] {
   if (!db || Platform.OS === 'web') {
@@ -1436,7 +1374,7 @@ export function countWorkoutSessions(): number {
 }
 
 /**
- * Supprime la totalité des logs d'entraînement (clear history).
+ * Supprime la totalité des logs d'entraînement et des ressentis (clear history).
  */
 export function clearAllWorkoutLogs(): void {
   if (!db || Platform.OS === 'web') {
@@ -1445,39 +1383,13 @@ export function clearAllWorkoutLogs(): void {
   }
 
   try {
-    db.runSync('DELETE FROM workout_logs;');
+    const database = db;
+    database.withTransactionSync(() => {
+      database.runSync('DELETE FROM workout_logs;');
+      database.runSync('DELETE FROM session_feedback;');
+    });
   } catch (error) {
     console.error('Erreur clearAllWorkoutLogs:', error);
-  }
-}
-
-/**
- * Modifie le type de séance (Push, Pull, Legs) pour tous les logs d'une séance passée donnée.
- */
-export function updateWorkoutSessionType(
-  date: string,
-  oldWorkoutId: number,
-  newWorkoutId: number
-): void {
-  if (!db || Platform.OS === 'web') {
-    memoryLogs = memoryLogs.map((log) => {
-      if (log.date === date && log.workoutId === oldWorkoutId) {
-        return { ...log, workoutId: newWorkoutId };
-      }
-      return log;
-    });
-    return;
-  }
-
-  try {
-    db.runSync(
-      `UPDATE workout_logs 
-       SET workout_id = ? 
-       WHERE date = ? AND workout_id = ?;`,
-      [newWorkoutId, date, oldWorkoutId]
-    );
-  } catch (error) {
-    console.error('Erreur updateWorkoutSessionType:', error);
   }
 }
 
@@ -1493,105 +1405,84 @@ export function deleteWorkoutSession(date: string, workoutId: number): void {
   }
 
   try {
-    db.runSync(
-      `DELETE FROM workout_logs WHERE date = ? AND workout_id = ?;`,
-      [date, workoutId]
-    );
+    const database = db;
+    database.withTransactionSync(() => {
+      database.runSync('DELETE FROM workout_logs WHERE date = ? AND workout_id = ?;', [date, workoutId]);
+      database.runSync('DELETE FROM session_feedback WHERE date = ? AND workout_id = ?;', [date, workoutId]);
+    });
   } catch (error) {
     console.error('Erreur deleteWorkoutSession:', error);
   }
 }
 
-/**
- * Insère les séries (ré)écrites d'un exercice pour une séance passée. Volontairement
- * "insert-only" : l'appelant (l'éditeur unifié de l'historique) doit avoir déjà supprimé tous
- * les anciens logs des exercices concernés — via `deleteExerciseFromSession` — AVANT d'appeler
- * cette fonction pour chacun d'eux. Combiner delete+insert exercice par exercice, dans la même
- * boucle, causait une perte de données si deux exercices finissaient sous le même nom (l'un
- * renommé vers le nom d'origine de l'autre) : le DELETE du second effaçait les lignes tout
- * juste insérées par le premier.
- *
- * Relie l'exercice au catalogue par son nom, sans tenir compte des majuscules ni des espaces,
- * anciens noms compris (resolveExerciseLink) : id ET nom exact du catalogue, sinon id 0 et le nom
- * saisi. Sans ça, une séance passée par cet éditeur perdait son lien vers le catalogue et
- * disparaissait du moteur de progression. Penser à appeler recomputeProgressionForExerciseNames()
- * une fois toutes les corrections enregistrées.
- */
-export function insertExerciseLogsForSession(
-  date: string,
-  workoutId: number,
-  exerciseName: string,
-  sets: {
-    setNumber: number;
-    weight: number;
-    repsTarget: number;
-    repsDone: number;
-    feeling: 'EASY' | 'MEDIUM' | 'HARD';
-    markedEasy?: boolean;
-    // Portés par série, comme en base : perdus par le passé (bug corrigé en même temps que
-    // l'ajout du collier de technique, qui suit le même principe).
-    mode?: 'GUIDED' | 'FREE' | null;
-    technique?: boolean;
-  }[]
-): void {
-  if (!db || Platform.OS === 'web') {
-    const { exerciseId, exerciseName: linkedName } = resolveExerciseLink(exerciseName, memoryExercises);
-    for (const s of sets) {
-      memoryLogs.push({
-        workoutId,
-        exerciseId,
-        exerciseName: linkedName,
-        date,
-        setNumber: s.setNumber,
-        weight: s.weight,
-        repsTarget: s.repsTarget,
-        repsDone: s.repsDone,
-        feeling: s.feeling,
-        markedEasy: !!s.markedEasy,
-        mode: s.mode,
-        technique: !!s.technique,
-      });
-    }
-    return;
-  }
-
-  try {
-    const link = resolveExerciseLink(exerciseName, db.getAllSync<CatalogEntry>(LINK_SQL.catalog));
-    for (const s of sets) {
-      db.runSync(
-        `INSERT INTO workout_logs
-        (workout_id, exercise_id, exercise_name, date, set_number, weight, reps_target, reps_done, feeling, mode, marked_easy, technique)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-        [workoutId, link.exerciseId, link.exerciseName, date, s.setNumber, s.weight, s.repsTarget, s.repsDone, s.feeling, s.mode || null, s.markedEasy ? 1 : 0, s.technique ? 1 : 0]
-      );
-    }
-  } catch (error) {
-    console.error('Erreur insertExerciseLogsForSession:', error);
-  }
+export interface SessionCorrection {
+  date: string;
+  originalWorkoutId: number;
+  workoutId: number;
+  /** Noms (d'avant correction) des exercices modifiés ou retirés : leurs séries sont remplacées. */
+  replacedExerciseNames: string[];
+  exercises: {
+    name: string;
+    sets: Pick<
+      WorkoutLogEntry,
+      'setNumber' | 'weight' | 'repsTarget' | 'repsDone' | 'feeling' | 'markedEasy' | 'mode' | 'technique'
+    >[];
+  }[];
 }
 
 /**
- * Supprime un exercice d'une séance passée.
+ * Enregistre la correction d'une séance passée, tout ou rien : en cas d'échec, renvoie false et
+ * l'ancienne version de la séance est intacte.
+ *
+ * Toutes les suppressions (par ancien nom) passent AVANT toute insertion (par nom final) : traiter
+ * delete+insert exercice par exercice effacerait les lignes tout juste insérées quand un exercice
+ * est renommé vers le nom d'origine d'un autre.
+ *
+ * Relie chaque exercice au catalogue par son nom, sans tenir compte des majuscules ni des espaces,
+ * anciens noms compris (resolveExerciseLink) : id ET nom exact du catalogue, sinon id 0 et le nom
+ * saisi. Sans ça, la séance disparaîtrait du moteur de progression. Penser à appeler
+ * recomputeProgressionForExerciseNames() ensuite.
  */
-export function deleteExerciseFromSession(
-  date: string,
-  workoutId: number,
-  exerciseName: string
-): void {
-  if (!db || Platform.OS === 'web') {
-    memoryLogs = memoryLogs.filter(
-      (log) => !(log.date === date && log.workoutId === workoutId && log.exerciseName === exerciseName)
-    );
-    return;
+export function saveSessionCorrection(c: SessionCorrection): boolean {
+  if (Platform.OS === 'web' || !db) {
+    memoryLogs = memoryLogs
+      .map((l) => (l.date === c.date && l.workoutId === c.originalWorkoutId ? { ...l, workoutId: c.workoutId } : l))
+      .filter((l) => !(l.date === c.date && l.workoutId === c.workoutId && c.replacedExerciseNames.includes(l.exerciseName)));
+    for (const ex of c.exercises) {
+      const link = resolveExerciseLink(ex.name, memoryExercises);
+      memoryLogs.push(...ex.sets.map((s) => ({ ...s, ...link, workoutId: c.workoutId, date: c.date })));
+    }
+    return true;
   }
 
+  const database = db;
   try {
-    db.runSync(
-      `DELETE FROM workout_logs WHERE date = ? AND workout_id = ? AND exercise_name = ?;`,
-      [date, workoutId, exerciseName]
-    );
+    database.withTransactionSync(() => {
+      if (c.workoutId !== c.originalWorkoutId) {
+        database.runSync('UPDATE workout_logs SET workout_id = ? WHERE date = ? AND workout_id = ?;', [
+          c.workoutId,
+          c.date,
+          c.originalWorkoutId,
+        ]);
+        moveSessionFeedback(database, c.date, c.originalWorkoutId, c.workoutId);
+      }
+      for (const name of c.replacedExerciseNames) {
+        database.runSync('DELETE FROM workout_logs WHERE date = ? AND workout_id = ? AND exercise_name = ?;', [
+          c.date,
+          c.workoutId,
+          name,
+        ]);
+      }
+      const catalog = database.getAllSync<CatalogEntry>(LINK_SQL.catalog);
+      for (const ex of c.exercises) {
+        const link = resolveExerciseLink(ex.name, catalog);
+        for (const s of ex.sets) insertLog(database, { ...s, ...link, workoutId: c.workoutId, date: c.date });
+      }
+    });
+    return true;
   } catch (error) {
-    console.error('Erreur deleteExerciseFromSession:', error);
+    console.error('Erreur saveSessionCorrection:', error);
+    return false;
   }
 }
 
@@ -1997,17 +1888,16 @@ const BACKUP_TABLES = [
 export interface FullBackup {
   schemaVersion: number;
   exportedAt: string;
+  /** Le catalogue sauvegardé est postérieur au remplacement du leg curl (absent des anciens fichiers). */
+  hasRdlCatalog?: boolean;
   tables: Partial<Record<(typeof BACKUP_TABLES)[number], Record<string, unknown>[]>>;
 }
 
 function readAllRows(table: string): Record<string, unknown>[] {
   if (!db) return [];
-  try {
-    return db.getAllSync<Record<string, unknown>>(`SELECT * FROM ${table};`);
-  } catch (error) {
-    console.error(`Erreur lecture ${table} pour sauvegarde:`, error);
-    return [];
-  }
+  // Une erreur doit remonter : une table lue comme vide donnerait une sauvegarde qui efface tout
+  // à la restauration. exportBackupFile() prévient alors que la sauvegarde a échoué.
+  return db.getAllSync<Record<string, unknown>>(`SELECT * FROM ${table};`);
 }
 
 /** Construit une sauvegarde complète : lignes brutes de chaque table (colonnes SQL d'origine). */
@@ -2021,6 +1911,7 @@ export function buildFullBackup(): FullBackup {
   return {
     schemaVersion: BACKUP_SCHEMA_VERSION,
     exportedAt: new Date().toISOString(),
+    hasRdlCatalog: true,
     tables,
   };
 }
@@ -2039,21 +1930,15 @@ export function restoreFullBackup(backup: FullBackup): { ok: boolean; error?: st
   }
 
   try {
-    db.withTransactionSync(() => {
+    const database = db;
+    database.withTransactionSync(() => {
       for (const table of BACKUP_TABLES) {
         const rows = backup.tables[table];
-        if (!rows) continue;
-        db!.runSync(`DELETE FROM ${table};`);
-        for (const row of rows) {
-          const columns = Object.keys(row);
-          if (columns.length === 0) continue;
-          const placeholders = columns.map(() => '?').join(', ');
-          db!.runSync(
-            `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${placeholders});`,
-            columns.map((c) => row[c]) as (string | number | null)[]
-          );
-        }
+        if (rows) replaceTableRows(database, table, rows);
       }
+      // Le drapeau de migration est déjà posé sur ce téléphone : sans ce rappel, une ancienne
+      // sauvegarde ramènerait le leg curl et retirerait le soulevé de terre roumain.
+      if (backup.tables.exercises && !backup.hasRdlCatalog) replaceLegCurlWithRdl(database);
     });
   } catch (error) {
     console.error('Erreur restoreFullBackup:', error);
@@ -2064,8 +1949,11 @@ export function restoreFullBackup(backup: FullBackup): { ok: boolean; error?: st
   // id qui a changé de sens depuis : on les relie par leur nom, puis on recalcule la progression.
   // Un échec ici n'annule pas la restauration (les données sont là) : il est seulement journalisé.
   try {
-    relinkWorkoutLogs(db);
-    recomputeProgression(db, null, false);
+    const database = db;
+    database.withTransactionSync(() => {
+      relinkWorkoutLogs(database);
+      recomputeProgression(database, null, false);
+    });
   } catch (error) {
     console.error('Erreur reliage après restauration:', error);
   }

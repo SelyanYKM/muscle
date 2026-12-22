@@ -41,10 +41,6 @@
         "color": "#FDC500"
       }],
       "expo-file-system",
-      ["expo-image-picker", {
-        "photosPermission": "mooscles a besoin d'accéder à tes photos pour ajouter une photo de suivi à une pesée.",
-        "cameraPermission": "mooscles a besoin de l'appareil photo pour prendre une photo de suivi."
-      }],
       ["react-native-notify-kit", {
         "android": {
           "foregroundService": {

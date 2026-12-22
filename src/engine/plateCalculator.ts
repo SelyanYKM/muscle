@@ -1,4 +1,4 @@
-import { PlateInfo } from '../types';
+import type { PlateInfo } from '../types';
 
 export const STANDARD_PLATES = [20, 10, 5, 2.5, 1.25];
 
